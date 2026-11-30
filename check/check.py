@@ -173,24 +173,80 @@ def has_prometheus_coverage(start, end):
     return all(ts in healthy for ts in expected)
 
 
-def result():
+def alert_summary(name, rules, times, fault_on, observed_end):
+    fire = episodes(times.get((name, "firing"), ()))
+    pend = episodes(times.get((name, "pending"), ()))
+    before = [e for e in fire if e[0] < fault_on]
+    during = [e for e in fire if fault_on <= e[0] < observed_end]
+    pend_during = [e for e in pend if fault_on <= e[0] < observed_end]
+    firing_seconds = sum(
+        min(b, observed_end) - max(a, fault_on) for a, b in fire
+        if b > fault_on and a < observed_end
+    )
+    longest_pending = max((min(b, observed_end) - a for a, b in pend_during), default=0)
+    return {
+        "name": name,
+        "baseline_first_firing_ts": before[0][0] if before else None,
+        "continuing_firing": any(b > fault_on for _, b in before),
+        "new_firing_count": len(during),
+        "first_new_firing_ts": during[0][0] if during else None,
+        "firing_seconds": round(firing_seconds, 3),
+        "baseline_pending_count": sum(a < fault_on for a, _ in pend),
+        "new_pending_count": len(pend_during),
+        "longest_new_pending_seconds": round(longest_pending, 3),
+        "configured_for_seconds": rules.get(name, {}).get("duration"),
+    }
+
+
+def print_alert(alert, fault_on, total):
+    print(f"\n   {alert['name']}")
+    first_before = alert["baseline_first_firing_ts"]
+    if first_before is not None:
+        print(f"      장애 전에도 울림 관측 ({kst(first_before)})")
+    continuing = alert["continuing_firing"]
+    if continuing:
+        print("      장애 시작 전부터 이어진 울림 있음")
+    first_new = alert["first_new_firing_ts"]
+    if first_new is not None:
+        print(f"      첫 새 울림: 장애 시작 후 {fmt(first_new - fault_on)} ({kst(first_new)})")
+    new_firing = alert["new_firing_count"]
+    new_pending = alert["new_pending_count"]
+    if new_firing or continuing:
+        rang = alert["firing_seconds"]
+        print(f"      새 울림 {new_firing}회 · 장애 중 울린 시간 {fmt(rang)} / {fmt(total)} ({rang / total:.0%})")
+    elif new_pending:
+        print("      장애 중 울림 없음 · Pending 기록만 있음")
+    else:
+        print("      장애 중 울림 없음")
+    if new_pending:
+        longest = alert["longest_new_pending_seconds"]
+        hold = alert["configured_for_seconds"]
+        setting = f" (설정 for {fmt(hold)})" if hold is not None else ""
+        print(f"      장애 중 시작된 Pending {new_pending}회 · 가장 길게 {fmt(longest)}{setting}")
+    before = alert["baseline_pending_count"]
+    if before:
+        print(f"      장애 전 10분 동안 Pending {before}회 관측")
+
+
+def result(as_json=False):
+    error_output = sys.stderr if as_json else sys.stdout
     if not os.path.exists(LOG):
-        print("장애 기록이 없음. fault start를 먼저 실행.")
+        print("장애 기록이 없음. fault start를 먼저 실행.", file=error_output)
         return 1
     with open(LOG) as f:
         events = [json.loads(line) for line in f if line.strip()]
     armed_at = [i for i, e in enumerate(events) if e["event"] == "armed"]
     if not armed_at:
-        print("예약된 장애가 없음")
+        print("예약된 장애가 없음", file=error_output)
         return 1
     armed = events[armed_at[-1]]
     recent = events[armed_at[-1] + 1:]
     first_transition = next((e for e in recent if e["event"] in {"on", "stopped"}), None)
     if first_transition is None:
-        print("장애가 아직 켜지지 않음")
+        print("장애가 아직 켜지지 않음", file=error_output)
         return 1
     if first_transition["event"] == "stopped":
-        print("장애가 켜지기 전에 취소됨")
+        print("장애가 켜지기 전에 취소됨", file=error_output)
         return 1
 
     on = first_transition
@@ -201,18 +257,20 @@ def result():
     observed_end = min(now, fault_end)
     total = observed_end - fault_on
     if total <= 0:
-        print("집계할 장애 시간이 없음")
+        print("집계할 장애 시간이 없음", file=error_output)
         return 1
 
-    print(f"장애 켜짐: {kst(fault_on)} (예약보다 {on.get('late_by_s', 0)}초 늦음)")
-    if now < fault_end:
-        print(f"중간 결과: {kst(observed_end)}까지 ({fmt(total)} 경과, 종료 예정 {kst(fault_end)})")
-    else:
-        print(f"장애 끝:   {kst(fault_end)} (총 {fmt(total)})")
+    in_progress = now < fault_end
+    if not as_json:
+        print(f"장애 켜짐: {kst(fault_on)} (예약보다 {on.get('late_by_s', 0)}초 늦음)")
+        if in_progress:
+            print(f"중간 결과: {kst(observed_end)}까지 ({fmt(total)} 경과, 종료 예정 {kst(fault_end)})")
+        else:
+            print(f"장애 끝:   {kst(fault_end)} (총 {fmt(total)})")
 
     if not has_prometheus_coverage(fault_on, observed_end):
-        print("\n경고: 집계 구간에 정상 Prometheus 자체 수집 기록이 빠져 있음.")
-        print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.")
+        print("\n경고: 집계 구간에 정상 Prometheus 자체 수집 기록이 빠져 있음.", file=error_output)
+        print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
     series = api("/api/v1/query_range", {
@@ -230,52 +288,38 @@ def result():
                 times.setdefault(key, set()).add(timestamp)
 
     rules = {r["name"]: r for r in loaded_rules().values()}
-    for name in sorted(set(rules) | {k[0] for k in times}):
-        fire = episodes(times.get((name, "firing"), ()))
-        pend = episodes(times.get((name, "pending"), ()))
-        pend_before = [e for e in pend if e[0] < fault_on]
-        pend_during = [e for e in pend if fault_on <= e[0] < observed_end]
-        before = [e for e in fire if e[0] < fault_on]
-        continuing = any(b > fault_on for _, b in before)
-        during = [e for e in fire if fault_on <= e[0] < observed_end]
-        print(f"\n   {name}")
-        if before:
-            print(f"      장애 전에도 울림 관측 ({kst(before[0][0])})")
-        if continuing:
-            print("      장애 시작 전부터 이어진 울림 있음")
-        if during:
-            first = during[0][0]
-            print(f"      첫 새 울림: 장애 시작 후 {fmt(first - fault_on)} ({kst(first)})")
-        if during or continuing:
-            rang = sum(min(b, observed_end) - max(a, fault_on)
-                       for a, b in fire if b > fault_on and a < observed_end)
-            print(f"      새 울림 {len(during)}회 · 장애 중 울린 시간 {fmt(rang)} / {fmt(total)} ({rang / total:.0%})")
-        elif pend_during:
-            print("      장애 중 울림 없음 · Pending 기록만 있음")
-        else:
-            print("      장애 중 울림 없음")
-        if pend_during:
-            longest = max(min(b, observed_end) - a for a, b in pend_during)
-            hold = rules.get(name, {}).get("duration")
-            setting = f" (설정 for {fmt(hold)})" if hold is not None else ""
-            print(f"      장애 중 시작된 Pending {len(pend_during)}회 · 가장 길게 {fmt(longest)}{setting}")
-        if pend_before:
-            print(f"      장애 전 10분 동안 Pending {len(pend_before)}회 관측")
-    print("\n시간은 5초 간격으로 조회한 근사값이며, 룰 평가 간격의 영향을 받음.")
+    alerts = [alert_summary(name, rules, times, fault_on, observed_end)
+              for name in sorted(set(rules) | {k[0] for k in times})]
+    if as_json:
+        print(json.dumps({
+            "schema_version": 1,
+            "status": "in_progress" if in_progress else "complete",
+            "fault_on_ts": fault_on,
+            "fault_start_late_seconds": on.get("late_by_s", 0),
+            "fault_end_ts": fault_end,
+            "observed_end_ts": observed_end,
+            "observed_seconds": round(total, 3),
+            "sample_step_seconds": STEP,
+            "alerts": alerts,
+        }, ensure_ascii=False, indent=2))
+    else:
+        for alert in alerts:
+            print_alert(alert, fault_on, total)
+        print(f"\n시간은 {STEP}초 간격으로 조회한 근사값이며, 룰 평가 간격의 영향을 받음.")
     return 0
 
 
 def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "rules"
+    args = sys.argv[1:]
     try:
-        if cmd == "rules":
+        if args in ([], ["rules"]):
             sys.exit(check_rules())
-        if cmd == "result":
-            sys.exit(result())
-        print("사용법: check [rules | result]")
+        if args in (["result"], ["result", "--json"]):
+            sys.exit(result(as_json="--json" in args))
+        print("사용법: check [rules | result [--json]]", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
-        print(f"Prometheus에 연결하지 못함: {e}")
+        print(f"Prometheus에 연결하지 못함: {e}", file=sys.stderr)
         sys.exit(1)
 
 
