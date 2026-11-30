@@ -2,7 +2,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,7 +23,7 @@ class ResultTests(unittest.TestCase):
             (1005.123, 1010.123),
         ])
 
-    def run_result(self, events, now, responses):
+    def run_result(self, events, now, responses, *, as_json=False):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "fault.log")
             path.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
@@ -34,7 +34,7 @@ class ResultTests(unittest.TestCase):
                 patch.object(check.time, "time", return_value=now),
                 patch.object(check, "api", side_effect=responses) as api,
             ):
-                code = check.result()
+                code = check.result(as_json=as_json)
         return code, output.getvalue(), api.call_args_list
 
     def test_stopped_run_counts_continuing_and_new_fires_separately(self):
@@ -122,3 +122,73 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("켜지기 전에 취소됨", output)
         self.assertEqual(calls, [])
+
+    def test_json_report_uses_observed_duration_and_keeps_non_firing_rules(self):
+        events = [
+            {"event": "armed", "start": 998, "end": 1040, "ts": 997},
+            {"event": "on", "ts": 1000, "late_by_s": 2},
+        ]
+        code, output, _ = self.run_result(events, 1013, [
+            {"result": [{"values": [[1000, "1"], [1005, "1"], [1010, "1"]]}]},
+            {"result": [
+                series("Example", "firing", [995, 1005, 1010]),
+                series("Example", "pending", [990, 1000]),
+            ]},
+            {"groups": [{
+                "file": "/rules/kit.yml", "name": "kit",
+                "rules": [{"type": "alerting", "name": "Example", "duration": 30},
+                          {"type": "alerting", "name": "Quiet", "duration": 0}],
+            }]},
+        ], as_json=True)
+
+        self.assertEqual(code, 0)
+        parsed = json.loads(output)
+        self.assertEqual(parsed.pop("alerts"), [
+            {
+                "name": "Example",
+                "baseline_first_firing_ts": 995,
+                "continuing_firing": False,
+                "new_firing_count": 1,
+                "first_new_firing_ts": 1005,
+                "firing_seconds": 8,
+                "baseline_pending_count": 1,
+                "new_pending_count": 1,
+                "longest_new_pending_seconds": 5,
+                "configured_for_seconds": 30,
+            },
+            {
+                "name": "Quiet",
+                "baseline_first_firing_ts": None,
+                "continuing_firing": False,
+                "new_firing_count": 0,
+                "first_new_firing_ts": None,
+                "firing_seconds": 0,
+                "baseline_pending_count": 0,
+                "new_pending_count": 0,
+                "longest_new_pending_seconds": 0,
+                "configured_for_seconds": 0,
+            },
+        ])
+        self.assertEqual(parsed, {
+            "schema_version": 1,
+            "status": "in_progress",
+            "fault_on_ts": 1000,
+            "fault_start_late_seconds": 2,
+            "fault_end_ts": 1040,
+            "observed_end_ts": 1013,
+            "observed_seconds": 13,
+            "sample_step_seconds": 5,
+        })
+
+    def test_json_report_is_not_emitted_when_coverage_is_missing(self):
+        events = [
+            {"event": "armed", "start": 1000, "end": 1040, "ts": 999},
+            {"event": "on", "ts": 1000},
+        ]
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            code, output, calls = self.run_result(events, 1050, [{"result": []}], as_json=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(output, "")
+        self.assertIn("판정할 수 없음", errors.getvalue())
+        self.assertEqual(len(calls), 1)

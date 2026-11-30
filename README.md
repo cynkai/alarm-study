@@ -94,6 +94,14 @@ docker compose run --rm check result
 
 중간 결과는 조회 시각까지, 조기 해제한 실험은 해제 시각까지 계산합니다. 집계 구간을 5초 간격으로 확인하며, Prometheus 자체 수집이 실패했거나 30초 넘게 새 성공 기록이 없는 구간이 있으면 판정을 보류합니다.
 
+실험 결과를 보관하거나 스크립트로 비교하려면 같은 집계를 JSON으로 저장할 수 있습니다.
+
+```bash
+docker compose run --rm -T check result --json > result.json
+```
+
+JSON의 `schema_version`은 1입니다. `status`는 `in_progress` 또는 `complete`이며, `observed_seconds`는 실제 집계 구간입니다. `alerts`에 알람 이름별 새 울림 횟수와 울린 시간, Pending 횟수와 최장 시간이 포함됩니다. `_ts`로 끝나는 필드는 Unix 타임스탬프(초)이고, 새 울림이 없으면 `first_new_firing_ts`는 `null`입니다. 판정할 수 없으면 종료 코드가 1이고 오류 메시지는 표준 오류로 출력됩니다.
+
 결과 계산을 로컬에서 검증하려면 Python 3.12에서 `python3 -m unittest discover -s tests`를 실행하세요.
 
 ## 실험 팁
