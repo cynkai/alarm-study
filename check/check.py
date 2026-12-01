@@ -1,12 +1,15 @@
 import glob
 import json
+import math
 import os
 import subprocess
 import sys
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 if os.name == "posix":
     import fcntl
@@ -161,22 +164,90 @@ def episodes(times):
     return [(a, b + STEP) for a, b in out]
 
 
-def first_prometheus_gap(start: float, end: float) -> float | None:
-    # A range query can reuse the last sample after scraping has stopped.
-    # Require a successful self-scrape within two configured scrape intervals.
-    up = 'up{job="prometheus"}'
-    query = f"{up} == 1 and (time() - timestamp({up}) <= {2 * SELF_SCRAPE_INTERVAL})"
-    series = api("/api/v1/query_range", {
-        "query": query, "start": start, "end": end, "step": STEP,
+@dataclass(frozen=True, slots=True)
+class ObservationGap:
+    timestamp: float
+    reason: Literal["coverage", "restart", "unknown"] = "coverage"
+
+
+def first_prometheus_gap(start: float, end: float) -> ObservationGap | None:
+    """Check raw self-scrapes and bounded process evidence over [start, end)."""
+    freshness = 2 * SELF_SCRAPE_INTERVAL
+    now = time.time()
+    query_end = math.floor(min(now, end + freshness) * 1000) / 1000
+    # Range selectors exclude their left edge; include the exact freshness boundary.
+    duration_ms = math.ceil((query_end - start + freshness) * 1000) + 1
+    series = api("/api/v1/query", {
+        "query": f'{{job="prometheus",__name__=~"up|process_start_time_seconds"}}[{duration_ms}ms]',
+        "time": query_end,
     })["result"]
-    healthy = {
-        round(float(ts) * 1000)
-        for s in series for ts, value in s["values"] if float(value) == 1
-    }
-    expected = range(round(start * 1000), round(end * 1000) + 1, STEP * 1000)
-    for ts in expected:
-        if ts not in healthy and ts / 1000 < end:
-            return ts / 1000
+    process_series = [
+        sorted((float(ts), float(value)) for ts, value in s["values"] if float(ts) <= query_end)
+        for s in series if s["metric"]["__name__"] == "process_start_time_seconds"
+    ]
+    process_samples = [sample for samples in process_series for sample in samples]
+    first_restart = min((
+        restart for samples in process_series
+        if (restart := first_process_restart(samples, start, end)) is not None
+    ), default=None)
+    samples = sorted(
+        (float(ts), float(value)) for s in series
+        if s["metric"]["__name__"] == "up"
+        for ts, value in s["values"] if float(ts) < end
+    )
+    gap = first_raw_scrape_gap(samples, start, end)
+    if first_restart is not None and (gap is None or first_restart <= gap):
+        return ObservationGap(first_restart, reason="restart")
+    if gap is not None:
+        return ObservationGap(gap)
+    # A recent restart may not have reached its first self-scrape yet.
+    if end > now - freshness and process_samples and max(ts for ts, _ in process_samples) < end:
+        try:
+            runtime = api("/api/v1/status/runtimeinfo")
+            started = datetime.fromisoformat(runtime["startTime"]).timestamp()
+        except (OSError, KeyError, TypeError, ValueError):
+            return ObservationGap(end, reason="unknown")
+        if start <= started < end:
+            return ObservationGap(started, reason="restart")
+    return None
+
+
+def first_process_restart(samples: list[tuple[float, float]], start: float, end: float) -> float | None:
+    """Bound jittered process epochs by the previous process's last raw sample."""
+    first_restart = None
+    previous = None
+    for ts, started in samples:
+        if previous is None or started != previous[1]:
+            restart = started if start <= started < end else None
+            if previous is not None and started <= previous[0]:
+                # A changed epoch cannot predate a scrape proving the old process alive.
+                # Keep this bound for the entire new epoch, including repeated samples.
+                restart = max(start, previous[0]) if start <= ts and previous[0] < end else None
+            if restart is not None and (first_restart is None or restart < first_restart):
+                first_restart = restart
+        previous = (ts, started)
+    return first_restart
+
+
+def first_raw_scrape_gap(samples: list[tuple[float, float]], start: float, end: float) -> float | None:
+    """Return the first interruption in sorted raw self-scrapes before end."""
+    freshness = 2 * SELF_SCRAPE_INTERVAL
+    leading = [(ts, value) for ts, value in samples if ts <= start]
+    if not leading:
+        return start
+    previous, value = leading[-1]
+    if value != 1 or start > previous + freshness:
+        return start
+    for ts, value in samples:
+        if ts <= start:
+            continue
+        if ts > previous + freshness:
+            return previous + freshness
+        if value != 1:
+            return ts
+        previous = ts
+    if end > previous + freshness:
+        return previous + freshness
     return None
 
 
@@ -300,8 +371,13 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
     baseline_start = fault_on - BASELINE_SECONDS
     gap = first_prometheus_gap(baseline_start, observed_end)
     if gap is not None:
-        period = "장애 전 10분" if gap < fault_on else "장애 중"
-        print(f"\n경고: {period} {kst(gap)}에 정상 Prometheus 자체 수집 기록이 빠져 있음.", file=error_output)
+        period = "장애 전 10분" if gap.timestamp < fault_on else "장애 중"
+        reason = {
+            "restart": "Prometheus 재시작 구간과 겹쳐 연속 관측을 확인할 수 없음",
+            "coverage": "정상 Prometheus 자체 수집 기록이 빠져 있음",
+            "unknown": "최근 Prometheus 프로세스의 연속 관측 여부를 확인할 수 없음",
+        }[gap.reason]
+        print(f"\n경고: {period} {kst(gap.timestamp)}에 {reason}.", file=error_output)
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
