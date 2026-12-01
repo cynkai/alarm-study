@@ -8,7 +8,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -22,6 +22,7 @@ KST = timezone(timedelta(hours=9))
 STEP = 5
 BASELINE_SECONDS = 600
 SCRAPE_INTERVAL = 15  # prometheus/prometheus.yml
+ALERT_SERIES_LABELS = {"__name__", "alertname", "alertstate"}
 
 
 def kst(ts):
@@ -386,9 +387,79 @@ def first_workload_gap(start: float, end: float) -> ObservationGap | None:
         time.sleep(min(delay, deadline - now))
 
 
-def alert_summary(name, rules, times, fault_on, observed_end):
-    fire = episodes(times.get((name, "firing"), ()))
-    pend = episodes(times.get((name, "pending"), ()))
+@dataclass
+class RuleObservations:
+    name: str
+    labels: dict[str, str]
+    duration: float | None = None
+    file: str | None = None
+    group: str | None = None
+    times: dict[str, set[float]] = field(default_factory=dict)
+
+    def matches(self, observed: dict[str, str]) -> bool:
+        # Templates are expanded by Prometheus. Only literal output labels can rule out a match.
+        return all(
+            "{{" in value or observed.get(key, "") == value
+            for key, value in self.labels.items() if key not in ALERT_SERIES_LABELS
+        )
+
+
+class RuleAttributionError(ValueError):
+    pass
+
+
+def summarize_rules(loaded, series, fault_on, observed_end):
+    by_name = {}
+    for (file, group, name), definitions in loaded.items():
+        for rule in definitions:
+            by_name.setdefault(name, []).append(
+                RuleObservations(name, rule.get("labels", {}), rule.get("duration"), file, group)
+            )
+
+    historical = {}
+    for row in series:
+        ticks = {float(ts) for ts, _ in row["values"] if float(ts) < observed_end}
+        if not ticks:
+            continue
+        metric = row["metric"]
+        name = metric["alertname"]
+        labels = {k: v for k, v in metric.items() if k not in ALERT_SERIES_LABELS}
+        if name in by_name:
+            candidates = [rule for rule in by_name[name] if rule.matches(labels)]
+            if len(candidates) != 1:
+                detail = "현재 룰과 일치하지 않음" if not candidates else "여러 룰과 일치함"
+                raise RuleAttributionError(
+                    f"{name}: {detail}. 관측 라벨 {json.dumps(labels, ensure_ascii=False, sort_keys=True)}. "
+                    "룰별 결과를 판정할 수 없음."
+                )
+            owner = candidates[0]
+        else:
+            # No definition remains to tell expression labels apart from rule labels.
+            key = (name, tuple(sorted(labels.items())))
+            if key not in historical:
+                historical[key] = RuleObservations(name, labels)
+            owner = historical[key]
+        owner.times.setdefault(metric["alertstate"], set()).update(ticks)
+
+    rows = [r for variants in by_name.values() for r in variants] + list(historical.values())
+    reports = []
+    rows.sort(key=lambda r: (
+        r.name, r.file or "", r.group or "", sorted(r.labels.items()), r.duration or 0
+    ))
+    for rule in rows:
+        report = alert_summary(rule, fault_on, observed_end)
+        if rule.file is None:
+            if rule.labels:
+                report["observed_labels"] = rule.labels
+        elif len(by_name[rule.name]) > 1:
+            report.update(labels=rule.labels, rule_file=rule.file, rule_group=rule.group)
+        reports.append(report)
+    return reports
+
+
+def alert_summary(rule, fault_on, observed_end):
+    fire = episodes(rule.times.get("firing", ()))
+    pend = episodes(rule.times.get("pending", ()))
     before = [e for e in fire if e[0] < fault_on]
     during = [e for e in fire if fault_on <= e[0] < observed_end]
     pend_during = [e for e in pend if fault_on <= e[0] < observed_end]
@@ -398,7 +469,7 @@ def alert_summary(name, rules, times, fault_on, observed_end):
     )
     longest_pending = max((min(b, observed_end) - a for a, b in pend_during), default=0)
     return {
-        "name": name,
+        "name": rule.name,
         "baseline_first_firing_ts": before[0][0] if before else None,
         "continuing_firing": any(b > fault_on for _, b in before),
         "new_firing_count": len(during),
@@ -407,12 +478,20 @@ def alert_summary(name, rules, times, fault_on, observed_end):
         "baseline_pending_count": sum(a < fault_on for a, _ in pend),
         "new_pending_count": len(pend_during),
         "longest_new_pending_seconds": round(longest_pending, 3),
-        "configured_for_seconds": rules.get(name, {}).get("duration"),
+        "configured_for_seconds": rule.duration,
     }
 
 
 def print_alert(alert, fault_on, total):
-    print(f"\n   {alert['name']}")
+    title = alert["name"]
+    if "labels" in alert:
+        labels = json.dumps(alert["labels"], ensure_ascii=False, sort_keys=True)
+        title += f" {labels} ({alert['rule_file']} / {alert['rule_group']})"
+        if not alert["new_pending_count"] and alert["configured_for_seconds"] is not None:
+            title += f" · 설정 for {fmt(alert['configured_for_seconds'])}"
+    elif "observed_labels" in alert:
+        title += " · 관측 라벨 " + json.dumps(alert["observed_labels"], ensure_ascii=False, sort_keys=True)
+    print(f"\n   {title}")
     first_before = alert["baseline_first_firing_ts"]
     if first_before is not None:
         print(f"      장애 전에도 울림 관측 ({kst(first_before)})")
@@ -527,17 +606,11 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         "end": observed_end,
         "step": STEP,
     })["result"]
-    times = {}
-    for s in series:
-        key = (s["metric"]["alertname"], s["metric"].get("alertstate"))
-        for ts, _ in s["values"]:
-            timestamp = float(ts)
-            if timestamp < observed_end:
-                times.setdefault(key, set()).add(timestamp)
-
-    rules = {r["name"]: r for matches in loaded_rules().values() for r in matches}
-    alerts = [alert_summary(name, rules, times, fault_on, observed_end)
-              for name in sorted(set(rules) | {k[0] for k in times})]
+    try:
+        alerts = summarize_rules(loaded_rules(), series, fault_on, observed_end)
+    except RuleAttributionError as error:
+        print(f"경고: {error}", file=error_output)
+        return 1
     if as_json:
         print(json.dumps({
             "schema_version": 1,
