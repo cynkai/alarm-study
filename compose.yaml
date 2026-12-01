@@ -48,6 +48,8 @@ services:
   fault:
     build: ./fault
     profiles: ["tools"]
+    environment:
+      - COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME}
     volumes:
       - faultstate:/state
   check:

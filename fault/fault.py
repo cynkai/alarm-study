@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -69,7 +70,11 @@ def encode():
     print(f"봉인(sha256): {digest}")
     print()
     print("아래 한 줄을 그대로 복사해서 실행:")
-    print(f"docker compose run --rm fault start {code}")
+    command = ["docker", "compose"]
+    project = os.environ.get("COMPOSE_PROJECT_NAME")
+    if project:
+        command.extend(["-p", project])
+    print(shlex.join([*command, "run", "--rm", "fault", "start", code]))
 
 
 def start(code):
