@@ -17,7 +17,7 @@ except ModuleNotFoundError:
 STATE = "/state/active.json"
 LOG = "/state/fault.log"
 KST = timezone(timedelta(hours=9))
-TYPES = {"error", "latency"}
+TYPES = ("error", "latency")
 
 
 def kst(ts):
@@ -53,44 +53,82 @@ def log_event(log, event, **fields):
 
 
 def validate(s):
+    if not isinstance(s, dict):
+        fail("시나리오는 JSON 객체여야 함")
     parts = s.get("parts")
     if not isinstance(parts, list) or not parts:
-        fail("parts가 비어 있음")
+        fail("parts에는 장애를 하나 이상 지정해야 함")
     for p in parts:
+        if not isinstance(p, dict):
+            fail("parts 항목은 JSON 객체여야 함")
         if p.get("type") not in TYPES:
             fail(f"알 수 없는 type: {p.get('type')}")
-        if not str(p.get("path", "")).startswith("/"):
+        if not isinstance(p.get("path"), str) or not p["path"].startswith("/"):
             fail("path는 /로 시작해야 함")
-        if not 0 < float(p.get("rate", 1.0)) <= 1:
-            fail("rate는 0보다 크고 1 이하")
-        if p["type"] == "latency" and not p.get("ms"):
-            fail("latency에는 ms가 필요")
-    if int(s.get("duration_s", 0)) <= 0:
-        fail("duration_s가 필요")
+        rate = p.get("rate", 1.0)
+        try:
+            valid_rate = not isinstance(rate, bool) and 0 < float(rate) <= 1
+        except (TypeError, ValueError, OverflowError):
+            valid_rate = False
+        if not valid_rate:
+            fail("rate는 0보다 크고 1 이하인 숫자여야 함")
+        if p["type"] == "latency":
+            ms = p.get("ms")
+            # Python's time.sleep converts the delay to signed 64-bit nanoseconds.
+            if type(ms) not in (int, float) or not (ms > 0 and ms * 1_000_000 < 2**63):
+                fail("ms는 지연 시간으로 표현할 수 있는 양수여야 함")
+    raw_duration = s.get("duration_s")
+    try:
+        duration = int(raw_duration)
+    except (TypeError, ValueError, OverflowError):
+        fail("duration_s는 양의 정수여야 함")
+    if isinstance(raw_duration, bool) or duration <= 0 or (isinstance(raw_duration, float) and raw_duration != duration):
+        fail("duration_s는 양의 정수여야 함")
+    return duration
 
 
-def schedule(s):
+def schedule_window(s, duration):
     at = s.get("at", "now")
-    if at == "now":
-        return time.time()
-    dt = datetime.fromisoformat(at)
-    if dt.tzinfo is None:
-        fail("at에는 +09:00 같은 시간대가 필요")
-    return dt.timestamp()
+    try:
+        if at == "now":
+            start = time.time()
+        else:
+            dt = datetime.fromisoformat(at)
+            if dt.tzinfo is None:
+                fail("at에는 +09:00 같은 시간대가 필요함")
+            start = dt.timestamp()
+        kst(start)
+    except (TypeError, ValueError, OverflowError, OSError):
+        fail("at를 KST 시각으로 표현할 수 없음")
+    try:
+        end = start + duration
+        kst(end)
+    except (ValueError, OverflowError, OSError):
+        fail("duration_s에 따른 종료 시각을 KST로 표현할 수 없음")
+    return start, end
 
 
 def encode():
-    s = json.load(sys.stdin)
-    validate(s)
+    try:
+        s = json.load(sys.stdin)
+    except ValueError:
+        fail("시나리오 JSON을 읽을 수 없음")
+    duration = validate(s)
     at = s.get("at", "now")
     if isinstance(at, str) and at.startswith("+"):
-        target = time.time() + int(at[1:])
-        s["at"] = datetime.fromtimestamp(target, KST).replace(microsecond=0).isoformat()
+        if not at[1:].isdecimal():
+            fail("상대 시각은 +초 형식이어야 함")
+        try:
+            target = time.time() + int(at[1:])
+            s["at"] = datetime.fromtimestamp(target, KST).replace(microsecond=0).isoformat()
+        except (ValueError, OverflowError, OSError):
+            fail("at를 KST 시각으로 표현할 수 없음")
+    sched, _ = schedule_window(s, duration)
     raw = json.dumps(s, separators=(",", ":")).encode()
     code = base64.urlsafe_b64encode(raw).decode()
     digest = hashlib.sha256(code.encode()).hexdigest()
     if s.get("at", "now") != "now":
-        print(f"예약 시각: {kst(schedule(s))}")
+        print(f"예약 시각: {kst(sched)}")
     print(f"봉인(sha256): {digest}")
     print()
     print("아래 한 줄을 그대로 복사해서 실행:")
@@ -106,10 +144,9 @@ def start(code):
         s = json.loads(base64.urlsafe_b64decode(code.encode()))
     except Exception:
         fail("시나리오 코드를 읽을 수 없음")
-    validate(s)
+    duration = validate(s)
     with lifecycle_update() as log:
-        sched = schedule(s)
-        end = sched + int(s["duration_s"])
+        sched, end = schedule_window(s, duration)
         now = time.time()
         if end <= now:
             fail("이미 끝난 시나리오")
