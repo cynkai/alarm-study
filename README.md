@@ -88,6 +88,8 @@ docker compose run --rm fault status
 
 `fault status`는 예약 시각을 기준으로 대기·진행·종료를 표시합니다. 실제 활성화 시각은 `payments`가 예약 구간에 첫 요청을 받을 때 기록합니다.
 
+`fault start`는 같은 시나리오 코드를 다시 실행해도 매번 새 **실행 ID**를 출력합니다. 진행 중에 다른 예약을 걸면 기존 실험은 교체 시각에 끝납니다. 새 예약이 미래 시각이라면 그때까지 장애는 꺼져 있습니다. 중간에 해제하려면 `docker compose run --rm fault stop`을 실행하세요. 이후 바로 재예약할 수 있으며, 실행 ID와 전환 시각은 `docker compose run --rm fault log`에서 확인할 수 있습니다.
+
 **3. 결과 보기** (장애가 끝난 뒤)
 
 ```bash
@@ -106,13 +108,24 @@ docker compose run --rm check result
 docker compose run --rm -T check result --json > result.json
 ```
 
+`check result`는 가장 최근 예약을 선택합니다. 이전 실험을 다시 조회하려면 `RUN_ID`를 해당 예약의 실행 ID로 바꿔 실행하세요. ID를 기록한 실험은 결과 JSON에도 `run_id`가 들어갑니다.
+
+```bash
+docker compose run --rm -T check result --run RUN_ID --json
+```
+
 JSON의 `schema_version`은 1입니다. `status`는 `in_progress` 또는 `complete`이며, `observed_seconds`는 실제 집계 구간입니다. `alerts`에 알람 이름별 새 울림 횟수와 울린 시간, Pending 횟수와 최장 시간이 포함됩니다. `_ts`로 끝나는 필드는 Unix 타임스탬프(초)이고, 새 울림이 없으면 `first_new_firing_ts`는 `null`입니다. 판정할 수 없으면 종료 코드가 1이고 오류 메시지는 표준 오류로 출력됩니다.
 
-결과 계산을 로컬에서 검증하려면 Python 3.12에서 `python3 -m unittest discover -s tests`를 실행하세요.
+결과 계산을 로컬에서 검증하려면 Python 3.12에서 `python3 -m unittest discover -s tests`를 실행하세요. 결제 서비스의 활성화·교체 테스트까지 모두 실행하려면 저장소 루트에서 다음 명령을 사용하세요.
+
+```bash
+docker compose run --rm --no-deps -v .:/src:ro -w /src --entrypoint python payments -m unittest discover -s tests
+```
 
 ## 실험 팁
 
-- **장애를 연달아 걸면** 이전 장애 기록이 "장애 전"으로 잡힙니다. 끝나고 10분 이상 쉬었다 거세요
+- **장애를 연달아 걸면** 앞 실험에서 울리던 알람이 다음 실험 시작 시점에도 이어질 수 있습니다. 이 경우 새 울림 횟수는 늘지 않고, 다음 실험과 겹친 시간만 울림 시간에 포함됩니다. 새 울림도 관측 시각으로 집계하므로, 원인을 비교할 때는 룰의 조회 구간과 `for` 시간에 남은 이전 장애의 영향을 고려하세요.
+- **독립적인 기준선을 확보하려면** 이전 장애의 영향이 룰에서 사라지고 알람이 해소된 뒤 10분 이상 기다리세요.
 - **장애 중에는 `--build`, `restart`, `down` 금지.** 앱이 다시 뜨는 몇 초 동안 에러가 나서 가짜 알람이 생깁니다
 
 ## 해볼 만한 실험

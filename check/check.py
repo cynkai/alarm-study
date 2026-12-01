@@ -8,6 +8,9 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+if os.name == "posix":
+    import fcntl
+
 PROM = os.environ.get("PROM_URL", "http://prometheus:9090")
 RULES_DIR = "/rules"
 LOG = "/state/fault.log"
@@ -232,23 +235,37 @@ def print_alert(alert, fault_on, total):
         print(f"      장애 전 10분 동안 Pending {before}회 관측")
 
 
-def result(as_json=False):
+def result(as_json: bool = False, run_id: str | None = None) -> int:
     error_output = sys.stderr if as_json else sys.stdout
     if not os.path.exists(LOG):
         print("장애 기록이 없음. fault start를 먼저 실행.", file=error_output)
         return 1
+    armed = None
+    recent = []
     with open(LOG) as f:
-        events = [json.loads(line) for line in f if line.strip()]
-    armed_at = [i for i, e in enumerate(events) if e["event"] == "armed"]
-    if not armed_at:
-        print("예약된 장애가 없음", file=error_output)
+        if os.name == "posix":
+            fcntl.flock(f, fcntl.LOCK_SH)
+        for line in f:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if event["event"] == "armed":
+                if run_id is None or event.get("run_id") == run_id:
+                    armed = event
+                    recent.clear()
+            elif armed is not None and event.get("run_id") == armed.get("run_id"):
+                recent.append(event)
+        now = time.time()
+    if armed is None:
+        message = "예약된 장애가 없음" if run_id is None else f"실행 기록을 찾을 수 없음: {run_id}"
+        print(message, file=error_output)
         return 1
-    armed = events[armed_at[-1]]
-    recent = events[armed_at[-1] + 1:]
-    first_transition = next((e for e in recent if e["event"] in {"on", "stopped"}), None)
-    now = time.time()
-    if first_transition is None or first_transition["event"] == "stopped":
-        if first_transition is None and now < armed["start"]:
+    selected_id = armed.get("run_id")
+    first_transition = next((e for e in recent if e["event"] in {"on", "stopped", "replaced"}), None)
+    if first_transition is None or first_transition["event"] != "on":
+        if first_transition is not None and first_transition["event"] == "replaced":
+            message = "활성화 기록 없이 다른 예약으로 교체됨."
+        elif first_transition is None and now < armed["start"]:
             message = f"예약 시작 전 ({kst(armed['start'])} 시작 예정)"
         elif first_transition is None and now < armed["end"]:
             message = "활성화 기록을 기다리는 중. payments에 요청이 들어오는지 확인하세요."
@@ -262,7 +279,7 @@ def result(as_json=False):
 
     on = first_transition
     fault_on = on["ts"]
-    ended = [e["ts"] for e in recent if e["event"] in {"off", "stopped"} and e["ts"] >= fault_on]
+    ended = [e["ts"] for e in recent if e["event"] in {"off", "stopped", "replaced"} and e["ts"] >= fault_on]
     fault_end = min(armed["end"], *ended) if ended else armed["end"]
     observed_end = min(now, fault_end)
     total = observed_end - fault_on
@@ -272,6 +289,8 @@ def result(as_json=False):
 
     in_progress = now < fault_end
     if not as_json:
+        if selected_id is not None:
+            print(f"실행 ID: {selected_id}")
         print(f"장애 켜짐: {kst(fault_on)} (예약보다 {on.get('late_by_s', 0)}초 늦음)")
         if in_progress:
             print(f"중간 결과: {kst(observed_end)}까지 ({fmt(total)} 경과, 종료 예정 {kst(fault_end)})")
@@ -306,6 +325,7 @@ def result(as_json=False):
     if as_json:
         print(json.dumps({
             "schema_version": 1,
+            **({"run_id": selected_id} if selected_id is not None else {}),
             "status": "in_progress" if in_progress else "complete",
             "fault_on_ts": fault_on,
             "fault_start_late_seconds": on.get("late_by_s", 0),
@@ -327,9 +347,16 @@ def main():
     try:
         if args in ([], ["rules"]):
             sys.exit(check_rules())
-        if args in (["result"], ["result", "--json"]):
-            sys.exit(result(as_json="--json" in args))
-        print("사용법: check [rules | result [--json]]", file=sys.stderr)
+        if args and args[0] == "result":
+            options = args[1:]
+            as_json = "--json" in options
+            if as_json:
+                options.remove("--json")
+            if not options:
+                sys.exit(result(as_json=as_json))
+            if len(options) == 2 and options[0] == "--run" and options[1] and not options[1].startswith("--"):
+                sys.exit(result(as_json=as_json, run_id=options[1]))
+        print("사용법: check [rules | result [--run ID] [--json]]", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
         print(f"Prometheus에 연결하지 못함: {e}", file=sys.stderr)
