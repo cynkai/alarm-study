@@ -20,7 +20,7 @@ LOG = "/state/fault.log"
 KST = timezone(timedelta(hours=9))
 STEP = 5
 BASELINE_SECONDS = 600
-SELF_SCRAPE_INTERVAL = 15  # prometheus/prometheus.yml
+SCRAPE_INTERVAL = 15  # prometheus/prometheus.yml
 
 
 def kst(ts):
@@ -167,20 +167,27 @@ def episodes(times):
 @dataclass(frozen=True, slots=True)
 class ObservationGap:
     timestamp: float
-    reason: Literal["coverage", "restart", "unknown"] = "coverage"
+    reason: Literal[
+        "coverage", "restart", "unknown", "app_coverage", "app_restart",
+        "traffic_silent", "traffic_unknown", "app_boundary",
+    ] = "coverage"
+
+
+def raw_observations(job: str, metrics: str, start: float, query_end: float):
+    # The range selector excludes its left edge. Include the full freshness allowance.
+    duration_ms = math.ceil((query_end - start + 2 * SCRAPE_INTERVAL) * 1000) + 1
+    return api("/api/v1/query", {
+        "query": f'{{job="{job}",__name__=~"{metrics}"}}[{duration_ms}ms]',
+        "time": query_end,
+    })["result"]
 
 
 def first_prometheus_gap(start: float, end: float) -> ObservationGap | None:
     """Check raw self-scrapes and bounded process evidence over [start, end)."""
-    freshness = 2 * SELF_SCRAPE_INTERVAL
+    freshness = 2 * SCRAPE_INTERVAL
     now = time.time()
     query_end = math.floor(min(now, end + freshness) * 1000) / 1000
-    # Range selectors exclude their left edge; include the exact freshness boundary.
-    duration_ms = math.ceil((query_end - start + freshness) * 1000) + 1
-    series = api("/api/v1/query", {
-        "query": f'{{job="prometheus",__name__=~"up|process_start_time_seconds"}}[{duration_ms}ms]',
-        "time": query_end,
-    })["result"]
+    series = raw_observations("prometheus", "up|process_start_time_seconds", start, query_end)
     process_series = [
         sorted((float(ts), float(value)) for ts, value in s["values"] if float(ts) <= query_end)
         for s in series if s["metric"]["__name__"] == "process_start_time_seconds"
@@ -230,8 +237,8 @@ def first_process_restart(samples: list[tuple[float, float]], start: float, end:
 
 
 def first_raw_scrape_gap(samples: list[tuple[float, float]], start: float, end: float) -> float | None:
-    """Return the first interruption in sorted raw self-scrapes before end."""
-    freshness = 2 * SELF_SCRAPE_INTERVAL
+    """Return the first interruption in sorted successful/failed scrape samples before end."""
+    freshness = 2 * SCRAPE_INTERVAL
     leading = [(ts, value) for ts, value in samples if ts <= start]
     if not leading:
         return start
@@ -249,6 +256,126 @@ def first_raw_scrape_gap(samples: list[tuple[float, float]], start: float, end: 
     if end > previous + freshness:
         return previous + freshness
     return None
+
+
+def raw_app_series(series, name):
+    return [row for row in series
+            if row["metric"].get("job") == "app" and row["metric"].get("__name__") == name]
+
+
+def first_app_gap(series, start: float, end: float) -> ObservationGap | None:
+    """Compare each app target's raw up and process samples over [start, end)."""
+    def target(row):
+        return frozenset((k, v) for k, v in row["metric"].items() if k != "__name__")
+
+    processes = {target(row): row["values"] for row in raw_app_series(series, "process_start_time_seconds")}
+    gaps = []
+    observed_target = False
+    for row in raw_app_series(series, "up"):
+        up = sorted((float(ts), float(value)) for ts, value in row["values"] if float(ts) < end)
+        if not up:
+            continue
+        observed_target = True
+        epochs = sorted((float(ts), float(value)) for ts, value in processes.get(target(row), ()))
+        # Process evidence may be scraped after the window, even for a restart inside it.
+        valid_epochs = [(ts, value) for ts, value in epochs if math.isfinite(value) and value > 0]
+        restart = first_process_restart(valid_epochs, start, end)
+        if restart is not None:
+            gaps.append(ObservationGap(restart, "app_restart"))
+        process_coverage = [(ts, int(math.isfinite(value) and value > 0)) for ts, value in epochs if ts < end]
+        for samples in (up, process_coverage):
+            gap = first_raw_scrape_gap(samples, start, end)
+            if gap is not None:
+                gaps.append(ObservationGap(gap, "app_coverage"))
+    if not observed_target:
+        return ObservationGap(start, "app_coverage")
+    return min(gaps, key=lambda gap: (gap.timestamp, gap.reason != "app_restart"), default=None)
+
+
+def first_request_gap(series: list[dict], start: float, end: float) -> ObservationGap | None:
+    """Check business request counters at successful app scrapes over [start, end)."""
+    freshness = 2 * SCRAPE_INTERVAL
+    snapshots = {
+        float(ts): {} for s in raw_app_series(series, "up") for ts, value in s["values"]
+        if float(value) == 1 and float(ts) + freshness >= start and float(ts) <= end + freshness
+    }
+    # A matrix entry identifies one label set. Comparing individual counters catches
+    # resets and disappearing series even when other routes continue to increase.
+    for label_set, counter in enumerate(raw_app_series(series, "http_requests_total")):
+        for ts, value in counter["values"]:
+            timestamp = float(ts)
+            if timestamp in snapshots:
+                snapshots[timestamp][label_set] = float(value)
+
+    leading = max((ts for ts in snapshots if ts <= start), default=None)
+    if leading is None:
+        return ObservationGap(start, "traffic_unknown")
+    previous_ts = leading
+    previous = {}
+    silent_since = start
+    for ts in sorted(ts for ts in snapshots if ts >= leading):
+        covered_to = min(ts, end)
+        if covered_to > previous_ts + freshness:
+            return ObservationGap(previous_ts + freshness, "traffic_unknown")
+        if ts > previous_ts + freshness:
+            break  # A gap outside the run cannot establish silence within it.
+        current = snapshots[ts]
+        comparable = current and previous.keys() <= current.keys() and all(
+            math.isfinite(value) and value >= previous.get(label, 0) for label, value in current.items()
+        )
+        if not comparable:
+            if ts < end:
+                return ObservationGap(max(start, ts), "traffic_unknown")
+            break
+        if any(value > previous.get(label, 0) for label, value in current.items()):
+            silent_since = max(start, ts)
+        elif covered_to >= silent_since + SCRAPE_INTERVAL:
+            return ObservationGap(silent_since, "traffic_silent")
+        if ts >= end:
+            break
+        previous_ts, previous = ts, current
+    if end > previous_ts + freshness:
+        return ObservationGap(previous_ts + freshness, "traffic_unknown")
+    return None
+
+
+def closing_scrapes(rows, metric: str, end: float, query_end: float) -> set:
+    """Target and timestamp pairs with usable evidence at or just after the cutoff."""
+    samples = set()
+    for row in raw_app_series(rows, metric):
+        for ts, value in reversed(row["values"]):
+            ts, value = float(ts), float(value)
+            if ts < end:
+                break
+            if ts > query_end or not math.isfinite(value) or value < 0:
+                continue
+            if (metric == "up" and value != 1) or (metric == "process_start_time_seconds" and value == 0):
+                continue
+            samples.add((row["metric"].get("instance"), ts))
+    return samples
+
+
+def first_workload_gap(start: float, end: float) -> ObservationGap | None:
+    """Freeze the observation window while waiting for the app scrape that closes it."""
+    deadline = end + 2 * SCRAPE_INTERVAL
+    metrics = ("up", "process_start_time_seconds", "http_requests_total")
+    while True:
+        now = time.time()
+        query_end = math.floor(min(now, deadline) * 1000) / 1000
+        rows = raw_observations("app", "|".join(metrics), start, query_end)
+        gap = first_app_gap(rows, start, end) or first_request_gap(rows, start, end)
+        if gap is not None:
+            return gap
+        # A restart between the last scrape and the CLI invocation is still invisible.
+        # Only a subsequent successful scrape of the same target closes that tail.
+        closing = [closing_scrapes(rows, name, end, query_end) for name in metrics]
+        if set.intersection(*closing):
+            return None
+        if now >= deadline:
+            return ObservationGap(end, "app_boundary")
+        last_scrape = max(float(ts) for row in raw_app_series(rows, "up") for ts, _ in row["values"])
+        delay = max(1.0, last_scrape + SCRAPE_INTERVAL + 0.5 - now)
+        time.sleep(min(delay, deadline - now))
 
 
 def alert_summary(name, rules, times, fault_on, observed_end):
@@ -369,13 +496,18 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
             print(f"장애 끝:   {kst(fault_end)} (총 {fmt(total)})")
 
     baseline_start = fault_on - BASELINE_SECONDS
-    gap = first_prometheus_gap(baseline_start, observed_end)
+    gap = first_prometheus_gap(baseline_start, observed_end) or first_workload_gap(baseline_start, observed_end)
     if gap is not None:
         period = "장애 전 10분" if gap.timestamp < fault_on else "장애 중"
         reason = {
             "restart": "Prometheus 재시작 구간과 겹쳐 연속 관측을 확인할 수 없음",
             "coverage": "정상 Prometheus 자체 수집 기록이 빠져 있음",
             "unknown": "최근 Prometheus 프로세스의 연속 관측 여부를 확인할 수 없음",
+            "app_coverage": "app 수집 실패 또는 앱 지표 누락으로 관측을 확인할 수 없음",
+            "app_restart": "app 재시작 구간과 겹쳐 연속 관측을 확인할 수 없음",
+            "traffic_silent": f"이 시점부터 {SCRAPE_INTERVAL}초 이상 앱 요청 증가가 없음",
+            "traffic_unknown": "앱 요청 지표가 누락되거나 초기화되어 요청량을 확인할 수 없음",
+            "app_boundary": "집계 종료 시각을 확인할 app 수집 기록이 없음",
         }[gap.reason]
         print(f"\n경고: {period} {kst(gap.timestamp)}에 {reason}.", file=error_output)
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)

@@ -16,6 +16,36 @@ def series(name, state, timestamps):
     }
 
 
+def app_scrapes(start, until, *, restart=None, silent=None):
+    timestamps = range(start - 30, until + 1, 15)
+
+    def metric(name, values, **labels):
+        return {
+            "metric": {"job": "app", "instance": "app:8000", "__name__": name, **labels},
+            "values": values,
+        }
+
+    requests = []
+    epochs = []
+    count = 100
+    epoch = 10
+    for ts in timestamps:
+        if restart is not None and ts - 15 < restart <= ts:
+            count = 0
+            epoch = restart
+        if silent is None or not silent[0] < ts <= silent[1]:
+            count += 15
+        epochs.append([ts, str(epoch)])
+        requests.append([ts, str(count)])
+    return {"result": [
+        metric("up", [[ts, "1"] for ts in timestamps]),
+        metric("process_start_time_seconds", epochs),
+        metric("http_requests_total", requests, endpoint="/", method="GET", status="200"),
+        metric("http_requests_total", [[ts, "0"] for ts in timestamps],
+               endpoint="/checkout", method="POST", status="502"),
+    ]}
+
+
 class ResultTests(unittest.TestCase):
     def test_episode_ends_at_first_missing_step(self):
         self.assertEqual(check.episodes([995.123, 1005.123]), [
@@ -49,6 +79,7 @@ class ResultTests(unittest.TestCase):
         ]
         code, output, calls = self.run_result(events, 1210, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            app_scrapes(400, 1070),
             {"result": [
                 series("Restarted", "firing", [990, 995, 1000, 1005, 1025, 1030, 1035]),
                 series("Continuing", "firing", [995, 1000, 1005]),
@@ -66,8 +97,8 @@ class ResultTests(unittest.TestCase):
         self.assertNotIn("AtStop", output)
         self.assertEqual(calls[0].args[0], "/api/v1/query")
         self.assertEqual(calls[0].args[1]["time"], 1070)
-        self.assertEqual(calls[1].args[1]["start"], 400)
-        self.assertEqual(calls[1].args[1]["end"], 1040)
+        self.assertEqual(calls[2].args[1]["start"], 400)
+        self.assertEqual(calls[2].args[1]["end"], 1040)
 
     def test_in_progress_metrics_use_elapsed_time(self):
         events = [
@@ -76,6 +107,7 @@ class ResultTests(unittest.TestCase):
         ]
         code, output, calls = self.run_result(events, 1017, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1017, 5)]}]},
+            app_scrapes(402, 1017),
             {"result": [
                 series("Current", "firing", [1005, 1010, 1015]),
                 series("Earlier", "firing", [900, 905]),
@@ -92,6 +124,72 @@ class ResultTests(unittest.TestCase):
         self.assertIn("Earlier\n      장애 전에도 울림 관측", output)
         self.assertEqual(output.count("장애 중 울림 없음"), 2)
         self.assertEqual(calls[0].args[1]["time"], 1017)
+
+    def quiet_rule_api(self, app, end):
+        def respond(path, params=None):
+            if path == "/api/v1/query":
+                if 'job="app"' in params["query"]:
+                    return app
+                self.assertIn('job="prometheus"', params["query"])
+                return {"result": [{"metric": {"__name__": "up", "job": "prometheus"},
+                                    "values": [[ts, "1"] for ts in range(400, end + 1, 15)]}]}
+            if path == "/api/v1/query_range" and params["query"] == "ALERTS":
+                return {"result": []}
+            if path == "/api/v1/rules":
+                return {"groups": [{"file": "/rules/kit.yml", "name": "kit", "rules": [
+                    {"type": "alerting", "name": "AppErrorRateHigh", "duration": 300},
+                ]}]}
+            self.fail(f"unexpected Prometheus request {path} {params}")
+        return respond
+
+    def test_healthy_prometheus_with_interrupted_app_or_traffic_withholds_verdict(self):
+        events = [{"event": "armed", "start": 1000, "end": 1105}, {"event": "on", "ts": 1000}]
+        for now in (1060, 1200):
+            cutoff = min(now, 1105 + 30)
+            for kwargs, reason, period in [
+                ({"restart": 1010}, "app 재시작", "장애 중"),
+                ({"silent": (1015, 1060)}, "요청 증가가 없음", "장애 중"),
+                ({"silent": (910, 970)}, "요청 증가가 없음", "장애 전 10분"),
+            ]:
+                app = app_scrapes(400, cutoff, **kwargs)
+                for as_json in (False, True):
+                    with self.subTest(now=now, kwargs=kwargs, as_json=as_json):
+                        with redirect_stderr(io.StringIO()) as errors:
+                            code, output, calls = self.run_result(
+                                events, now, self.quiet_rule_api(app, cutoff), as_json=as_json,
+                            )
+                        self.assertEqual(code, 1)
+                        diagnostic = errors.getvalue() if as_json else output
+                        self.assertIn(reason, diagnostic)
+                        self.assertIn(period, diagnostic)
+                        self.assertNotIn("장애 중 울림 없음", diagnostic)
+                        if as_json:
+                            self.assertEqual(output, "")
+                        self.assertFalse(any(c.args[0] == "/api/v1/query_range" for c in calls))
+
+    def test_post_run_app_restart_and_silence_preserve_quiet_historical_verdict(self):
+        events = [{"event": "armed", "start": 1000, "end": 1045}, {"event": "on", "ts": 1000}]
+        cases = [{}, {"restart": 1055}, {"silent": (1045, 1075)}]
+        for kwargs in cases:
+            app = app_scrapes(400, 1075, **kwargs)
+            for as_json in (False, True):
+                with self.subTest(kwargs=kwargs, as_json=as_json):
+                    code, output, calls = self.run_result(
+                        events, 1200, self.quiet_rule_api(app, 1075), as_json=as_json,
+                    )
+                    self.assertEqual(code, 0)
+                    if as_json:
+                        report = json.loads(output)
+                        self.assertEqual(report["status"], "complete")
+                        self.assertEqual(report["observed_end_ts"], 1045)
+                        self.assertEqual(report["alerts"][0]["new_firing_count"], 0)
+                    else:
+                        self.assertIn("장애 중 울림 없음", output)
+                    target = calls[1].args[1]
+                    self.assertEqual(calls[1].args[0], "/api/v1/query")
+                    self.assertIn('job="app"', target["query"])
+                    self.assertIn("http_requests_total", target["query"])
+                    self.assertLessEqual(target["time"], 1075)
 
     def test_missing_prometheus_samples_late_in_run_prevent_verdict(self):
         events = [
@@ -163,6 +261,7 @@ class ResultTests(unittest.TestCase):
         ]
         code, output, _ = self.run_result(events, 1013, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1013, 5)]}]},
+            app_scrapes(398, 1013),
             {"result": [
                 series("Example", "firing", [995, 1005, 1010]),
                 series("Example", "pending", [990, 1000]),
@@ -429,6 +528,7 @@ class ResultTests(unittest.TestCase):
         ]
         code, output, calls = self.run_result(events, 1400, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            app_scrapes(400, 1070),
             {"result": [series("Later", "firing", [1040, 1045])]},
             {"groups": []},
         ], as_json=True, run_id="old")
@@ -439,7 +539,7 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(report["fault_end_ts"], 1040)
         self.assertEqual(report["observed_seconds"], 40)
         self.assertEqual(report["alerts"], [])
-        self.assertEqual(calls[1].args[1]["end"], 1040)
+        self.assertEqual(calls[2].args[1]["end"], 1040)
 
     def test_latest_run_ignores_delayed_predecessor_events(self):
         events = [
@@ -454,6 +554,7 @@ class ResultTests(unittest.TestCase):
             with self.subTest(as_json=as_json):
                 code, output, _ = self.run_result(events, 1100, [
                     {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(405, 1040, 5)]}]},
+                    app_scrapes(405, 1070),
                     {"result": []}, {"groups": []},
                 ], as_json=as_json)
                 self.assertEqual(code, 0)
@@ -507,6 +608,7 @@ class ResultTests(unittest.TestCase):
         ]
         code, output, _ = self.run_result(events, 1100, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            app_scrapes(400, 1070),
             {"result": []}, {"groups": []},
         ], as_json=True)
         self.assertEqual(code, 0)
@@ -548,6 +650,7 @@ class ResultTests(unittest.TestCase):
         ]
         code, output, _ = self.run_result(events, 1100, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            app_scrapes(400, 1070),
             {"result": []}, {"groups": []},
         ], as_json=True)
         self.assertEqual(code, 0)
