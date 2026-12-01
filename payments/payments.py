@@ -1,6 +1,6 @@
+import fcntl
 import json
 import logging
-import os
 import random
 import threading
 import time
@@ -14,39 +14,41 @@ app = Flask(__name__)
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 _lock = threading.Lock()
-_cache = {"mtime": None, "state": None}
-_active = False
+_active = None
 
 
 def load_state():
     try:
-        mtime = os.path.getmtime(STATE)
-    except OSError:
-        _cache.update(mtime=None, state=None)
+        with open(STATE) as f:
+            return json.load(f)
+    except FileNotFoundError:
         return None
-    if mtime != _cache["mtime"]:
-        try:
-            with open(STATE) as f:
-                _cache.update(mtime=mtime, state=json.load(f))
-        except (OSError, ValueError):
-            pass
-    return _cache["state"]
 
 
 def active_parts():
     global _active
-    s = load_state()
-    now = time.time()
-    on = bool(s) and s["start"] <= now < s["end"]
-    with _lock:
-        if on != _active:
-            _active = on
-            rec = {"ts": round(now, 3), "event": "on" if on else "off"}
-            if on:
-                rec["late_by_s"] = round(now - s["start"], 1)
-            with open(LOG, "a") as f:
-                f.write(json.dumps(rec) + "\n")
-    return s["parts"] if on else []
+    with _lock, open(LOG, "a") as log:
+        fcntl.flock(log, fcntl.LOCK_EX)
+        s = load_state()
+        now = time.time()
+        identity = None
+        if s:
+            identity = s.get("run_id") or (s["start"], s["end"], s.get("sha256"))
+        on = bool(s) and s["start"] <= now < s["end"]
+        event = None
+        if on and identity != _active:
+            event = {"event": "on", "late_by_s": round(now - s["start"], 1)}
+        elif not on and _active is not None and identity == _active:
+            # stop and replacement already record their own terminal event.
+            event = {"event": "off"}
+        if event is not None:
+            event["ts"] = round(now, 3)
+            if "run_id" in s:
+                event["run_id"] = s["run_id"]
+            log.write(json.dumps(event) + "\n")
+            log.flush()
+        _active = identity if on else None
+        return s["parts"] if on else []
 
 
 def injected_error(path):
