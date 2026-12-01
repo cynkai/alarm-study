@@ -246,18 +246,24 @@ def result(as_json=False):
     armed = events[armed_at[-1]]
     recent = events[armed_at[-1] + 1:]
     first_transition = next((e for e in recent if e["event"] in {"on", "stopped"}), None)
-    if first_transition is None:
-        print("장애가 아직 켜지지 않음", file=error_output)
-        return 1
-    if first_transition["event"] == "stopped":
-        print("장애가 켜지기 전에 취소됨", file=error_output)
+    now = time.time()
+    if first_transition is None or first_transition["event"] == "stopped":
+        if first_transition is None and now < armed["start"]:
+            message = f"예약 시작 전 ({kst(armed['start'])} 시작 예정)"
+        elif first_transition is None and now < armed["end"]:
+            message = "활성화 기록을 기다리는 중. payments에 요청이 들어오는지 확인하세요."
+        # fault.log timestamps have millisecond precision.
+        elif first_transition is not None and first_transition["ts"] < round(armed["end"], 3):
+            message = "활성화 기록 없이 예약이 취소됨."
+        else:
+            message = "활성화 기록 없이 예약 구간이 끝남. 집계할 장애 구간이 없음."
+        print(message, file=error_output)
         return 1
 
     on = first_transition
     fault_on = on["ts"]
     ended = [e["ts"] for e in recent if e["event"] in {"off", "stopped"} and e["ts"] >= fault_on]
     fault_end = min(armed["end"], *ended) if ended else armed["end"]
-    now = time.time()
     observed_end = min(now, fault_end)
     total = observed_end - fault_on
     if total <= 0:
