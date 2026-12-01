@@ -7,6 +7,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -70,7 +71,7 @@ def loaded_rules():
         base = os.path.basename(g["file"])
         for r in g["rules"]:
             if r.get("type") == "alerting":
-                found[(base, g["name"], r["name"])] = r
+                found.setdefault((base, g["name"], r["name"]), []).append(r)
     return found
 
 
@@ -116,25 +117,32 @@ def check_rules():
     reload_prometheus()
 
     print("\n2) 로드 (Prometheus가 실제로 읽었나)")
-    deadline = time.time() + 45
+    expected_counts = Counter((base, group, name) for base, group, name, _ in expected)
+    deadline = time.monotonic() + 45
     while True:
         found = loaded_rules()
-        waiting = [x for x in expected
-                   if found.get(x[:3], {}).get("health", "unknown") == "unknown"]
-        if not waiting or time.time() > deadline:
+        waiting = any(
+            len(found.get(key, ())) < count or any(r.get("health", "unknown") == "unknown" for r in found[key])
+            for key, count in expected_counts.items()
+        )
+        if not waiting or time.monotonic() >= deadline:
             break
         time.sleep(3)
     load_ok = True
-    for base, g, a, _ in expected:
-        r = found.get((base, g, a))
-        if r is None:
+    for (base, group, name), count in expected_counts.items():
+        matches = found.get((base, group, name), ())
+        if len(matches) != count:
             load_ok = False
-            print(f"   실패  {a} ({base}): Prometheus에 없음")
-        elif r.get("health") != "ok":
-            load_ok = False
-            print(f"   실패  {a}: {r.get('health')} {r.get('lastError', '')}")
-        else:
-            print(f"   통과  {a}")
+            print(f"   실패  {name} ({base}, {group}): 파일에 {count}개, Prometheus에 {len(matches)}개")
+        for rule in matches:
+            label = name
+            if count > 1 or len(matches) > 1:
+                label += " " + json.dumps(rule.get("labels", {}), ensure_ascii=False, sort_keys=True)
+            if rule.get("health") != "ok":
+                load_ok = False
+                print(f"   실패  {label}: {rule.get('health')} {rule.get('lastError', '')}")
+            else:
+                print(f"   통과  {label}")
 
     print("\n3) 지표 존재 (룰이 이름으로 지정한 지표가 실제로 있나)")
     known = set(api("/api/v1/label/__name__/values"))
@@ -527,7 +535,7 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
             if timestamp < observed_end:
                 times.setdefault(key, set()).add(timestamp)
 
-    rules = {r["name"]: r for r in loaded_rules().values()}
+    rules = {r["name"]: r for matches in loaded_rules().values() for r in matches}
     alerts = [alert_summary(name, rules, times, fault_on, observed_end)
               for name in sorted(set(rules) | {k[0] for k in times})]
     if as_json:
