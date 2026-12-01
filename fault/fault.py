@@ -5,7 +5,14 @@ import os
 import shlex
 import sys
 import time
+import uuid
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
+
+try:
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 
 STATE = "/state/active.json"
 LOG = "/state/fault.log"
@@ -22,10 +29,27 @@ def fail(msg):
     sys.exit(1)
 
 
-def log_event(event, **fields):
+@contextmanager
+def lifecycle_update():
+    """Serialize state changes with payments observations and result snapshots."""
+    if fcntl is None:
+        fail("start/stop은 Docker Compose에서 실행하세요.")
+    with open(LOG, "ab", buffering=0) as log:
+        fcntl.flock(log, fcntl.LOCK_EX)
+        checkpoint = log.seek(0, os.SEEK_END)
+        try:
+            yield log
+        except OSError:
+            # A failed state publish or unlink must not close the previous run.
+            log.truncate(checkpoint)
+            raise
+
+
+def log_event(log, event, **fields):
     rec = {"ts": round(time.time(), 3), "event": event, **fields}
-    with open(LOG, "a") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    line = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+    if log.write(line) != len(line):
+        raise OSError("장애 기록을 모두 쓰지 못함")
 
 
 def validate(s):
@@ -83,39 +107,63 @@ def start(code):
     except Exception:
         fail("시나리오 코드를 읽을 수 없음")
     validate(s)
-    sched = schedule(s)
-    end = sched + int(s["duration_s"])
-    now = time.time()
-    if end <= now:
-        fail("이미 끝난 시나리오")
-    late = max(0.0, now - sched)
-    digest = hashlib.sha256(code.encode()).hexdigest()
-    state = {"parts": s["parts"], "start": sched, "end": end, "sha256": digest}
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, STATE)
-    log_event("armed", start=sched, end=end, late_by_s=round(late, 1), sha256=digest[:12])
+    with lifecycle_update() as log:
+        sched = schedule(s)
+        end = sched + int(s["duration_s"])
+        now = time.time()
+        if end <= now:
+            fail("이미 끝난 시나리오")
+        late = max(0.0, now - sched)
+        digest = hashlib.sha256(code.encode()).hexdigest()
+        run_id = uuid.uuid4().hex
+        state = {"parts": s["parts"], "start": sched, "end": end,
+                 "sha256": digest, "run_id": run_id}
+        try:
+            with open(STATE) as f:
+                previous = json.load(f)
+        except FileNotFoundError:
+            previous = None
+        tmp = STATE + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(state, f)
+            if previous and previous["end"] > now:
+                fields = {"run_id": previous["run_id"]} if "run_id" in previous else {}
+                log_event(log, "replaced", ts=round(now, 3), **fields)
+            log_event(log, "armed", ts=round(now, 3), start=sched, end=end, late_by_s=round(late, 1),
+                      sha256=digest[:12], run_id=run_id)
+            os.replace(tmp, STATE)
+        except OSError:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp)
+            raise
     print(f"장애 예약: {kst(sched)} ~ {kst(end)}")
+    print(f"실행 ID: {run_id}")
     if late > 1:
         print(f"예약 시각보다 {late:.0f}초 늦게 실행됨 (기록됨)")
 
 
 def stop():
-    if os.path.exists(STATE):
+    with lifecycle_update() as log:
+        try:
+            with open(STATE) as f:
+                state = json.load(f)
+        except FileNotFoundError:
+            print("켜진 장애 없음")
+            return
+        fields = {"run_id": state["run_id"]} if "run_id" in state else {}
+        log_event(log, "stopped", **fields)
         os.remove(STATE)
-        log_event("stopped")
-        print("장애 해제")
-    else:
-        print("켜진 장애 없음")
+    print("장애 해제")
 
 
 def status():
-    if not os.path.exists(STATE):
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+    except FileNotFoundError:
         print("켜진 장애 없음")
         return
-    with open(STATE) as f:
-        s = json.load(f)
     now = time.time()
     if now < s["start"]:
         state = "예약 대기 중"
@@ -124,17 +172,23 @@ def status():
     else:
         state = "예약 구간 종료"
     print(f"{state}: {kst(s['start'])} ~ {kst(s['end'])}")
+    if "run_id" in s:
+        print(f"실행 ID: {s['run_id']}")
 
 
 def show_log():
-    if not os.path.exists(LOG):
+    try:
+        log = open(LOG)
+    except FileNotFoundError:
         print("기록 없음")
         return
-    with open(LOG) as f:
-        for line in f:
-            rec = json.loads(line)
-            extra = {k: v for k, v in rec.items() if k not in ("ts", "event")}
-            print(kst(rec["ts"]), rec["event"], json.dumps(extra, ensure_ascii=False))
+    with log:
+        if fcntl is not None:
+            fcntl.flock(log, fcntl.LOCK_SH)
+        records = [json.loads(line) for line in log]
+    for rec in records:
+        extra = {k: v for k, v in rec.items() if k not in ("ts", "event")}
+        print(kst(rec["ts"]), rec["event"], json.dumps(extra, ensure_ascii=False))
 
 
 def main():

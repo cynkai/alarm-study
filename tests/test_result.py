@@ -23,7 +23,7 @@ class ResultTests(unittest.TestCase):
             (1005.123, 1010.123),
         ])
 
-    def run_result(self, events, now, responses, *, as_json=False):
+    def run_result(self, events, now, responses, *, as_json=False, run_id=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "fault.log")
             path.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
@@ -34,7 +34,7 @@ class ResultTests(unittest.TestCase):
                 patch.object(check.time, "time", return_value=now),
                 patch.object(check, "api", side_effect=responses) as api,
             ):
-                code = check.result(as_json=as_json)
+                code = check.result(as_json=as_json, run_id=run_id)
         return code, output.getvalue(), api.call_args_list
 
     def test_stopped_run_counts_continuing_and_new_fires_separately(self):
@@ -258,3 +258,153 @@ class ResultTests(unittest.TestCase):
         with patch.object(check, "api", return_value=response):
             self.assertIsNone(check.first_prometheus_gap(1019.005, 1024.005))
             self.assertEqual(check.first_prometheus_gap(1019.005, 1024.0054), 1024.005)
+
+    def test_historical_run_ignores_foreign_events_and_repeated_observations(self):
+        events = [
+            {"event": "armed", "run_id": "old", "sha256": "same", "start": 1000, "end": 1200},
+            {"event": "on", "run_id": "foreign", "ts": 990},
+            {"event": "on", "run_id": "old", "ts": 1000},
+            {"event": "off", "run_id": "foreign", "ts": 1005},
+            {"event": "off", "ts": 1010},
+            {"event": "replaced", "run_id": "old", "ts": 1040},
+            {"event": "armed", "run_id": "new", "sha256": "same", "start": 1040, "end": 1300},
+            {"event": "on", "run_id": "new", "ts": 1040},
+            {"event": "on", "run_id": "old", "ts": 1050},
+            {"event": "off", "run_id": "old", "ts": 1100},
+            {"event": "stopped", "run_id": "new", "ts": 1120},
+        ]
+        code, output, calls = self.run_result(events, 1400, [
+            {"result": [{"values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            {"result": [series("Later", "firing", [1040, 1045])]},
+            {"groups": []},
+        ], as_json=True, run_id="old")
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertEqual(report["run_id"], "old")
+        self.assertEqual(report["fault_on_ts"], 1000)
+        self.assertEqual(report["fault_end_ts"], 1040)
+        self.assertEqual(report["observed_seconds"], 40)
+        self.assertEqual(report["alerts"], [])
+        self.assertEqual(calls[1].args[1]["end"], 1040)
+
+    def test_latest_run_ignores_delayed_predecessor_events(self):
+        events = [
+            {"event": "armed", "run_id": "old", "start": 800, "end": 1200},
+            {"event": "armed", "run_id": "new", "start": 1000, "end": 1040},
+            {"event": "stopped", "run_id": "old", "ts": 1001},
+            {"event": "on", "run_id": "new", "ts": 1005},
+            {"event": "off", "run_id": "old", "ts": 1010},
+            {"event": "off", "run_id": "new", "ts": 1041},
+        ]
+        for as_json in (False, True):
+            with self.subTest(as_json=as_json):
+                code, output, _ = self.run_result(events, 1100, [
+                    {"result": [{"values": [[ts, "1"] for ts in range(405, 1040, 5)]}]},
+                    {"result": []}, {"groups": []},
+                ], as_json=as_json)
+                self.assertEqual(code, 0)
+                if as_json:
+                    report = json.loads(output)
+                    self.assertEqual(report["run_id"], "new")
+                    self.assertEqual(report["observed_seconds"], 35)
+                else:
+                    self.assertIn("실행 ID: new", output)
+                    self.assertIn("총 0분 35초", output)
+
+    def test_cancelled_and_replaced_runs_emit_no_json_or_queries(self):
+        for terminal in ("stopped", "replaced"):
+            with self.subTest(terminal=terminal):
+                events = [
+                    {"event": "armed", "run_id": "old", "start": 1000, "end": 1200},
+                    {"event": terminal, "run_id": "old", "ts": 999},
+                    {"event": "armed", "run_id": "new", "start": 1000, "end": 1200},
+                    {"event": "on", "run_id": "new", "ts": 1000},
+                    {"event": "on", "run_id": "old", "ts": 1001},
+                ]
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    code, output, calls = self.run_result(events, 1300, [], as_json=True, run_id="old")
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                self.assertEqual(calls, [])
+                self.assertIn("교체됨" if terminal == "replaced" else "취소됨", errors.getvalue())
+
+    def test_unknown_run_does_not_fall_back_to_legacy_or_latest(self):
+        events = [
+            {"event": "armed", "start": 900, "end": 950},
+            {"event": "on", "ts": 900},
+            {"event": "armed", "run_id": "known", "start": 1000, "end": 1100},
+            {"event": "on", "run_id": "known", "ts": 1000},
+        ]
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            code, output, calls = self.run_result(events, 1200, [], as_json=True, run_id="unknown")
+        self.assertEqual(code, 1)
+        self.assertEqual(output, "")
+        self.assertEqual(calls, [])
+        self.assertIn("unknown", errors.getvalue())
+
+    def test_legacy_latest_ignores_tagged_foreign_transitions(self):
+        events = [
+            {"event": "armed", "start": 1000, "end": 1040},
+            {"event": "stopped", "run_id": "foreign", "ts": 999},
+            {"event": "on", "ts": 1000},
+            {"event": "off", "run_id": "foreign", "ts": 1010},
+        ]
+        code, output, _ = self.run_result(events, 1100, [
+            {"result": [{"values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            {"result": []}, {"groups": []},
+        ], as_json=True)
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertNotIn("run_id", report)
+        self.assertEqual(report["observed_seconds"], 40)
+
+    def test_result_cli_accepts_both_run_json_flag_orders(self):
+        for options in (["--run", "chosen", "--json"], ["--json", "--run", "chosen"]):
+            with (
+                self.subTest(options=options),
+                patch.object(check.sys, "argv", ["check", "result", *options]),
+                patch.object(check, "result", return_value=0) as result,
+                self.assertRaises(SystemExit) as exit_result,
+            ):
+                check.main()
+            self.assertEqual(exit_result.exception.code, 0)
+            result.assert_called_once_with(as_json=True, run_id="chosen")
+
+    def test_result_cli_rejects_missing_run_and_duplicate_flags(self):
+        for options in (["--run"], ["--run", "--json"], ["--json", "--json"],
+                        ["--run", "a", "--run", "b"]):
+            with (
+                self.subTest(options=options),
+                patch.object(check.sys, "argv", ["check", "result", *options]),
+                patch.object(check, "result") as result,
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as exit_result,
+            ):
+                check.main()
+            self.assertEqual(exit_result.exception.code, 1)
+            result.assert_not_called()
+
+    def test_legacy_delayed_off_before_on_does_not_cancel_reservation(self):
+        events = [
+            {"event": "armed", "start": 1000, "end": 1040},
+            {"event": "off", "ts": 999},
+            {"event": "on", "ts": 1000},
+        ]
+        code, output, _ = self.run_result(events, 1100, [
+            {"result": [{"values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            {"result": []}, {"groups": []},
+        ], as_json=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["observed_seconds"], 40)
+
+    def test_legacy_delayed_off_without_on_keeps_waiting_for_activation(self):
+        events = [
+            {"event": "armed", "start": 1000, "end": 1040},
+            {"event": "off", "ts": 999},
+        ]
+        code, output, calls = self.run_result(events, 1010, [])
+        self.assertEqual(code, 1)
+        self.assertIn("활성화 기록을 기다리는 중", output)
+        self.assertEqual(calls, [])
