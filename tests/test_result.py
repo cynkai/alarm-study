@@ -114,15 +114,46 @@ class ResultTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertIn('timestamp(up{job="prometheus"})', calls[0].args[1]["query"])
 
-    def test_cancelled_before_activation_does_not_query_prometheus(self):
-        events = [
-            {"event": "armed", "start": 1000, "end": 1200, "ts": 990},
-            {"event": "stopped", "ts": 995},
+    def test_unactivated_latest_reservation_reports_its_state_without_queries(self) -> None:
+        previous = [
+            {"event": "armed", "start": 800, "end": 850, "ts": 795},
+            {"event": "on", "ts": 800},
+            {"event": "off", "ts": 850},
         ]
-        code, output, calls = self.run_result(events, 1017, [])
+        cases = [
+            (999, None, "예약 시작 전"),
+            (1000, None, "활성화 기록을 기다리는 중"),
+            (1199, None, "활성화 기록을 기다리는 중"),
+            (1200, None, "활성화 기록 없이 예약 구간이 끝남"),
+            (1210, None, "활성화 기록 없이 예약 구간이 끝남"),
+            (999, 995, "활성화 기록 없이 예약이 취소됨"),
+            (1210, 1100, "활성화 기록 없이 예약이 취소됨"),
+            (1200, 1200, "활성화 기록 없이 예약 구간이 끝남"),
+            (1210, 1201, "활성화 기록 없이 예약 구간이 끝남"),
+        ]
+        for now, stopped, expected in cases:
+            events = [*previous, {"event": "armed", "start": 1000, "end": 1200, "ts": 990}]
+            if stopped is not None:
+                events.append({"event": "stopped", "ts": stopped})
+            for as_json in (False, True):
+                with self.subTest(now=now, stopped=stopped, as_json=as_json):
+                    errors = io.StringIO()
+                    with redirect_stderr(errors):
+                        code, output, calls = self.run_result(events, now, [], as_json=as_json)
 
+                    self.assertEqual(code, 1)
+                    self.assertEqual(calls, [])
+                    self.assertIn(expected, errors.getvalue() if as_json else output)
+                    self.assertEqual(output if as_json else errors.getvalue(), "")
+
+    def test_cleanup_and_expiry_in_same_recorded_millisecond(self):
+        events = [
+            {"event": "armed", "start": 1000.0004, "end": 1200.0004, "ts": 990},
+            {"event": "stopped", "ts": 1200.000},
+        ]
+        code, output, calls = self.run_result(events, 1210, [])
         self.assertEqual(code, 1)
-        self.assertIn("켜지기 전에 취소됨", output)
+        self.assertIn("활성화 기록 없이 예약 구간이 끝남", output)
         self.assertEqual(calls, [])
 
     def test_json_report_uses_observed_duration_and_keeps_non_firing_rules(self):

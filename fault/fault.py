@@ -113,11 +113,11 @@ def status():
         s = json.load(f)
     now = time.time()
     if now < s["start"]:
-        state = "대기 중"
+        state = "예약 대기 중"
     elif now < s["end"]:
-        state = "진행 중"
+        state = "예약 구간 진행 중"
     else:
-        state = "끝남"
+        state = "예약 구간 종료"
     print(f"{state}: {kst(s['start'])} ~ {kst(s['end'])}")
 
 
