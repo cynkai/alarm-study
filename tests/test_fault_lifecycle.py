@@ -2,10 +2,12 @@ import base64
 import io
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from fault import fault
 
@@ -93,6 +95,191 @@ class PaymentsLifecycleTests(LifecycleFixture):
         self.enterContext(patch.object(payments, "STATE", str(self.state)))
         self.enterContext(patch.object(payments, "LOG", str(self.log)))
         self.enterContext(patch.object(payments, "_observation", None))
+        self.threads = self.enterContext(patch.object(payments, "Thread"))
+        self.rules = {"status": "success", "data": {"groups": []}}
+        self.metrics = (b"prometheus_config_last_reload_success_timestamp_seconds 900\n"
+                        b"prometheus_config_last_reload_successful 1\n")
+        self.rules_api = self.enterContext(patch("urllib.request.urlopen", side_effect=self.prometheus_response))
+
+    def prometheus_response(self, url, timeout):
+        if url == payments.PROM + "/metrics":
+            return io.BytesIO(self.metrics)
+        return io.BytesIO(json.dumps(self.rules).encode())
+
+    def run_worker(self):
+        kwargs = self.threads.call_args.kwargs
+        kwargs["target"](*kwargs["args"])
+
+    def test_each_activation_records_the_loaded_settings_once(self) -> None:
+        run = self.start("1970-01-01T00:18:20+00:00")
+        self.assertEqual(payments.active_parts(), [])
+        self.rules_api.assert_not_called()
+        group = {"file": "/etc/prometheus/rules/shop.yml", "name": "shop", "rules": [
+            {"type": "alerting", "name": "Checkout", "duration": hold, "labels": {"variant": label},
+             "alerts": [{"state": "pending"}]}
+            for label, hold in (("fast", 20), ("slow", 180))
+        ]}
+        self.rules["data"]["groups"].append(group)
+        self.clock.return_value = 1100
+        self.assertTrue(payments.active_parts())
+        self.threads.assert_called_once_with(target=payments.record_rule_snapshot, args=(run, 1100), daemon=True)
+        self.run_worker()
+        group["rules"][0]["duration"] = 60
+        payments._observation = None
+        self.assertTrue(payments.active_parts())
+        self.clock.return_value = 1160
+        self.assertEqual(payments.active_parts(), [])
+        self.threads.assert_called_once()
+        self.assertEqual(self.rules_api.call_args_list, [
+            call(payments.PROM + "/api/v1/rules?type=alert&exclude_alerts=true", timeout=1),
+            call(payments.PROM + "/metrics", timeout=1),
+        ])
+
+        later = self.start()
+        self.assertTrue(payments.active_parts())
+        self.assertEqual(self.threads.call_count, 2)
+        self.run_worker()
+        snapshots = {record["run_id"]: record["rules"] for record in map(json.loads, self.log.read_text().splitlines())
+                     if record["event"] == "rule_snapshot"}
+        self.assertEqual(snapshots[run], [
+            {"file": "shop.yml", "group": "shop", "name": "Checkout", "duration": hold, "labels": {"variant": label}}
+            for label, hold in (("fast", 20), ("slow", 180))
+        ])
+        self.assertEqual([r["duration"] for r in snapshots[later]], [60, 180])
+
+    def test_failed_capture_does_not_change_fault_or_get_retried(self) -> None:
+        self.rules_api.side_effect = TimeoutError("timeout")
+        run = self.start()
+        self.assertTrue(payments.active_parts())
+        with self.assertLogs(payments.app.logger, level="WARNING"):
+            self.run_worker()
+        self.rules_api.side_effect = self.prometheus_response
+        payments._observation = None
+        self.assertTrue(payments.active_parts())
+        self.assertEqual(self.transitions(), [("armed", run), ("on", run)])
+        self.threads.assert_called_once()
+        self.rules_api.assert_called_once()
+        self.start()
+        self.assertTrue(payments.active_parts())
+        self.run_worker()
+        self.assertEqual(json.loads(self.log.read_text().splitlines()[-1])["rules"], [])
+
+    def test_worker_can_fail_to_start_without_affecting_fault(self) -> None:
+        self.threads.return_value.start.side_effect = RuntimeError("can't start new thread")
+        run = self.start()
+        with self.assertLogs(payments.app.logger, level="WARNING"):
+            self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts())
+        self.assertEqual(self.transitions(), [("armed", run), ("on", run)])
+        self.threads.assert_called_once()
+
+    def test_incomplete_snapshot_write_preserves_readable_run_history(self) -> None:
+        class ShortWrite(io.FileIO):
+            def write(self, data):
+                return super().write(data[:8])
+
+        def open_for_capture(path, mode="r", **kwargs):
+            if path == payments.LOG:
+                return ShortWrite(path, mode)
+            return open(path, mode, **kwargs)
+
+        run = self.start()
+        self.assertTrue(payments.active_parts())
+        with patch.object(payments, "open", open_for_capture, create=True), self.assertLogs(payments.app.logger):
+            self.run_worker()
+        fault.stop()
+        self.assertEqual(self.transitions(), [("armed", run), ("on", run), ("stopped", run)])
+
+    def test_requests_and_run_transitions_continue_during_a_slow_capture(self) -> None:
+        for action in ("active", "stop", "replace", "expire"):
+            with self.subTest(action=action):
+                entered, release = threading.Event(), threading.Event()
+                workers = []
+
+                def worker(**kwargs):
+                    thread = threading.Thread(**kwargs)
+                    workers.append(thread)
+                    return thread
+
+                def slow_response(*args, **kwargs):
+                    entered.set()
+                    if not release.wait(timeout=5):
+                        raise TimeoutError("capture held up a request or transition")
+                    return self.prometheus_response(*args, **kwargs)
+
+                self.threads.side_effect = worker
+                self.rules_api.side_effect = slow_response
+                run = self.start()
+                with ThreadPoolExecutor(max_workers=2) as requests:
+                    try:
+                        activating = requests.submit(payments.active_parts)
+                        self.assertTrue(entered.wait(timeout=2))
+                        self.assertTrue(activating.result(timeout=2))
+                        self.assertTrue(requests.submit(payments.active_parts).result(timeout=2))
+                        if action == "stop":
+                            requests.submit(fault.stop).result(timeout=2)
+                        elif action == "replace":
+                            requests.submit(self.start).result(timeout=2)
+                        elif action == "expire":
+                            self.clock.return_value += 60
+                    finally:
+                        release.set()
+                        for thread in workers:
+                            thread.join(timeout=2)
+                self.assertEqual(len(workers), 1)
+                self.assertFalse(workers[0].is_alive())
+                self.assertEqual(self.transitions().count(("rule_snapshot", run)), int(action == "active"))
+
+    def test_invalid_response_cannot_be_recorded_as_empty_or_partial(self) -> None:
+        good = {"type": "alerting", "name": "A", "duration": 0, "labels": {}}
+
+        def with_rules(rules):
+            return {"status": "success", "data": {"groups": [{"name": "shop", "file": "shop.yml", "rules": rules}]}}
+
+        for response in (
+            {"status": "error", "data": {"groups": []}}, {"status": "success", "data": {"groups": {}}},
+            {"status": "success", "data": {"groups": [], "groupNextToken": "more"}},
+            with_rules([good, {**good, "duration": None}]), with_rules([good, {**good, "duration": float("nan")}]),
+            with_rules([good, {**good, "labels": {"variant": 7}}]),
+        ):
+            with self.subTest(response=response):
+                self.rules = response
+                run = self.start()
+                self.assertTrue(payments.active_parts())
+                with self.assertLogs(payments.app.logger, level="WARNING"):
+                    self.run_worker()
+                self.assertNotIn(("rule_snapshot", run), self.transitions())
+
+    def test_delayed_worker_verifies_the_last_reload_against_unrounded_activation(self) -> None:
+        cases = [
+            ("1000.12351", 1, True), ("1000.12359", 1, False), ("900", 0, False),
+            ("nan", 1, False), ("0", 1, False), (None, 1, False), ("900", None, False),
+        ]
+        for value, successful, captured in cases:
+            with self.subTest(value=value, successful=successful):
+                self.clock.return_value = 1000.12355
+                run = self.start()
+                self.assertTrue(payments.active_parts())
+                self.clock.return_value = 1010
+                self.metrics = b"another_metric 1\n"
+                if successful is not None:
+                    self.metrics += f"prometheus_config_last_reload_successful {successful}\n".encode()
+                if value is not None:
+                    self.metrics += f"prometheus_config_last_reload_success_timestamp_seconds {value}\n".encode()
+                if captured:
+                    self.run_worker()
+                else:
+                    with self.assertLogs(payments.app.logger, level="WARNING"):
+                        self.run_worker()
+                self.assertEqual(("rule_snapshot", run) in self.transitions(), captured)
+
+    def test_capture_clock_earlier_than_activation_is_discarded(self) -> None:
+        run = self.start()
+        self.clock.return_value = 1005
+        self.assertTrue(payments.active_parts())
+        self.clock.return_value = 1004
+        self.run_worker()
+        self.assertEqual(self.transitions(), [("armed", run), ("on", run)])
 
     def test_active_replacement_observes_new_run_without_idle(self) -> None:
         first = self.start()
