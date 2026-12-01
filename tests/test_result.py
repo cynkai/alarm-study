@@ -16,6 +16,14 @@ def series(name, state, timestamps, **labels):
     }
 
 
+def recorded_rule(name, duration, **labels):
+    return {"file": "lab.yml", "group": "lab", "name": name, "labels": labels, "duration": duration}
+
+
+def snapshot(run_id, ts, rules):
+    return {"event": "rule_snapshot", "run_id": run_id, "ts": ts, "rules": rules}
+
+
 def app_scrapes(start, until, *, restart=None, silent=None):
     timestamps = range(start - 30, until + 1, 15)
 
@@ -85,7 +93,6 @@ class ResultTests(unittest.TestCase):
                 series("Continuing", "firing", [995, 1000, 1005]),
                 series("AtStop", "firing", [1040]),
             ]},
-            {"groups": []},
         ])
 
         self.assertEqual(code, 0)
@@ -113,7 +120,6 @@ class ResultTests(unittest.TestCase):
                 series("Earlier", "firing", [900, 905]),
                 series("PendingOnly", "pending", [1010, 1015]),
             ]},
-            {"groups": []},
         ])
 
         self.assertEqual(code, 0)
@@ -135,10 +141,6 @@ class ResultTests(unittest.TestCase):
                                     "values": [[ts, "1"] for ts in range(400, end + 1, 15)]}]}
             if path == "/api/v1/query_range" and params["query"] == "ALERTS":
                 return {"result": []}
-            if path == "/api/v1/rules":
-                return {"groups": [{"file": "/rules/kit.yml", "name": "kit", "rules": [
-                    {"type": "alerting", "name": "AppErrorRateHigh", "duration": 300},
-                ]}]}
             self.fail(f"unexpected Prometheus request {path} {params}")
         return respond
 
@@ -168,7 +170,9 @@ class ResultTests(unittest.TestCase):
                         self.assertFalse(any(c.args[0] == "/api/v1/query_range" for c in calls))
 
     def test_post_run_app_restart_and_silence_preserve_quiet_historical_verdict(self):
-        events = [{"event": "armed", "start": 1000, "end": 1045}, {"event": "on", "ts": 1000}]
+        events = [{"event": "armed", "run_id": "run", "start": 1000, "end": 1045},
+                  {"event": "on", "run_id": "run", "ts": 1000},
+                  snapshot("run", 1001, [recorded_rule("AppErrorRateHigh", 300)])]
         cases = [{}, {"restart": 1055}, {"silent": (1045, 1075)}]
         for kwargs in cases:
             app = app_scrapes(400, 1075, **kwargs)
@@ -256,8 +260,9 @@ class ResultTests(unittest.TestCase):
 
     def test_json_report_uses_observed_duration_and_keeps_non_firing_rules(self):
         events = [
-            {"event": "armed", "start": 998, "end": 1040, "ts": 997},
-            {"event": "on", "ts": 1000, "late_by_s": 2},
+            {"event": "armed", "run_id": "run", "start": 998, "end": 1040, "ts": 997},
+            {"event": "on", "run_id": "run", "ts": 1000, "late_by_s": 2},
+            snapshot("run", 1001, [recorded_rule("Example", 30), recorded_rule("Quiet", 0)]),
         ]
         code, output, _ = self.run_result(events, 1013, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1013, 5)]}]},
@@ -266,11 +271,6 @@ class ResultTests(unittest.TestCase):
                 series("Example", "firing", [995, 1005, 1010]),
                 series("Example", "pending", [990, 1000]),
             ]},
-            {"groups": [{
-                "file": "/rules/kit.yml", "name": "kit",
-                "rules": [{"type": "alerting", "name": "Example", "duration": 30},
-                          {"type": "alerting", "name": "Quiet", "duration": 0}],
-            }]},
         ], as_json=True)
 
         self.assertEqual(code, 0)
@@ -303,7 +303,9 @@ class ResultTests(unittest.TestCase):
         ])
         self.assertEqual(parsed, {
             "schema_version": 1,
+            "run_id": "run",
             "status": "in_progress",
+            "rule_snapshot_status": "captured",
             "fault_on_ts": 1000,
             "fault_start_late_seconds": 2,
             "fault_end_ts": 1040,
@@ -313,12 +315,13 @@ class ResultTests(unittest.TestCase):
         })
 
     def run_rule_report(self, rules, history, *, as_json=True):
-        events = [{"event": "armed", "start": 1000, "end": 1040}, {"event": "on", "ts": 1000}]
+        events = [{"event": "armed", "run_id": "run", "start": 1000, "end": 1040},
+                  {"event": "on", "run_id": "run", "ts": 1000},
+                  snapshot("run", 1001, rules)]
         return self.run_result(events, 1100, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 15)]}]},
             app_scrapes(400, 1070),
             {"result": history},
-            {"groups": [{"file": "/rules/lab.yml", "name": "lab", "rules": rules}]},
         ], as_json=as_json)
 
     def test_same_name_reports_each_rules_pending_firing_and_hold(self):
@@ -326,8 +329,8 @@ class ResultTests(unittest.TestCase):
         fast = {"variant": "fast", "owner": "payments"}
         slow = {"variant": "slow", "owner": "payments"}
         rules = [
-            {"type": "alerting", "name": name, "labels": slow, "duration": 180},
-            {"type": "alerting", "name": name, "labels": fast, "duration": 10},
+            recorded_rule(name, 180, **slow),
+            recorded_rule(name, 10, **fast),
         ]
         history = [
             series(name, "pending", [1000, 1005], endpoint="/a", **fast),
@@ -364,7 +367,7 @@ class ResultTests(unittest.TestCase):
 
     def test_same_name_rule_without_history_is_kept_quiet(self):
         rules = [
-            {"type": "alerting", "name": "Shared", "labels": {"variant": variant}, "duration": hold}
+            recorded_rule("Shared", hold, variant=variant)
             for variant, hold in (("quiet", 120), ("observed", 5))
         ]
         code, output, _ = self.run_rule_report(rules, [series("Shared", "firing", [1010], variant="observed")])
@@ -377,7 +380,7 @@ class ResultTests(unittest.TestCase):
 
     def test_sibling_pending_does_not_bridge_separate_episodes(self):
         rules = [
-            {"type": "alerting", "name": "Shared", "labels": {"variant": variant}, "duration": hold}
+            recorded_rule("Shared", hold, variant=variant)
             for variant, hold in (("fast", 5), ("slow", 60))
         ]
         history = [
@@ -401,7 +404,7 @@ class ResultTests(unittest.TestCase):
             ([{"tier": "{{ $labels.owner }}"}, {"tier": "{{ $labels.team }}"}], {"tier": "shared"}),
         ]
         for labels, observed in cases:
-            rules = [{"type": "alerting", "name": "Ambiguous", "duration": 30, "labels": item} for item in labels]
+            rules = [recorded_rule("Ambiguous", 30, **item) for item in labels]
             for as_json in (False, True):
                 with self.subTest(labels=labels, as_json=as_json), redirect_stderr(io.StringIO()) as errors:
                     code, output, _ = self.run_rule_report(
@@ -433,14 +436,107 @@ class ResultTests(unittest.TestCase):
 
     def test_series_beyond_end_cannot_block_unobserved_sibling_rules(self):
         rules = [
-            {"type": "alerting", "name": "Shared", "labels": {"team": "pay"}, "duration": 5},
-            {"type": "alerting", "name": "Shared", "labels": {"team": "pay", "tier": "api"}, "duration": 30},
+            recorded_rule("Shared", 5, team="pay"),
+            recorded_rule("Shared", 30, team="pay", tier="api"),
         ]
         history = [series("Shared", "firing", [1040], team="pay", tier="api")]
         code, output, _ = self.run_rule_report(rules, history)
         self.assertEqual(code, 0)
         rows = json.loads(output)["alerts"]
         self.assertCountEqual([(r["configured_for_seconds"], r["new_firing_count"]) for r in rows], [(5, 0), (30, 0)])
+
+    def test_first_replay_after_reload_reads_selected_activation(self):
+        original = [recorded_rule("Shared", 10, variant="fast"), recorded_rule("Shared", 90, variant="slow")]
+        reloaded = [recorded_rule("Shared", 60, variant="fast"), original[1]]
+        events = [
+            {"event": "armed", "run_id": "first", "start": 999.5, "end": 1040},
+            snapshot("first", 1000, reloaded),
+            {"event": "on", "run_id": "first", "ts": 1000},
+            snapshot("other", 1000, reloaded),
+            snapshot("first", 999.9999, original),
+            snapshot("first", 1001, reloaded),
+            {"event": "armed", "run_id": "second", "start": 1100, "end": 1140},
+            {"event": "on", "run_id": "second", "ts": 1100},
+            snapshot("first", 1100, original),
+            snapshot("second", 1101, reloaded),
+        ]
+        for run_id, start, fast_hold in (("first", 1000, 10), (None, 1100, 60)):
+            with self.subTest(run_id=run_id):
+                history = [series("Shared", "pending", [start, start + 5], variant="fast"),
+                           series("Shared", "pending", range(start, start + 40, 5), variant="slow")]
+                if run_id == "first":
+                    history.append(series("Shared", "firing", [1010, 1015], variant="fast"))
+                responses = [
+                    {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(start - 600, start + 40, 15)]}]},
+                    app_scrapes(start - 600, start + 70),
+                    {"result": history},
+                    {"groups": [{"file": "lab.yml", "name": "lab", "rules": [
+                        {**rule, "type": "alerting"} for rule in reloaded
+                    ]}]},
+                ]
+                code, output, calls = self.run_result(events, 1300, responses, run_id=run_id, as_json=True)
+                self.assertEqual(code, 0)
+                report = json.loads(output)
+                rows = {r["labels"]["variant"]: r for r in report["alerts"]}
+                fast, slow = rows["fast"], rows["slow"]
+                self.assertEqual(fast["configured_for_seconds"], fast_hold)
+                self.assertEqual(slow["configured_for_seconds"], 90)
+                self.assertEqual((slow["new_pending_count"], slow["longest_new_pending_seconds"],
+                                  slow["new_firing_count"], slow["firing_seconds"]), (1, 40, 0, 0))
+                self.assertEqual(fast["new_pending_count"], 1)
+                self.assertEqual(fast["longest_new_pending_seconds"], 10)
+                self.assertEqual(fast["new_firing_count"], int(run_id == "first"))
+                self.assertEqual(fast["firing_seconds"], 10 if run_id == "first" else 0)
+                self.assertEqual(report["rule_snapshot_status"], "captured")
+                self.assertNotIn("/api/v1/rules", [c.args[0] for c in calls])
+                if run_id == "first":
+                    # A later reload can rename the observed label and remove its sibling entirely.
+                    changed_labels = {"groups": [{"file": "lab.yml", "name": "lab", "rules": [
+                        {"type": "alerting", "name": "Shared", "labels": {"variant": "renamed"}, "duration": 60},
+                    ]}]}
+                    code, again, _ = self.run_result(events, 1300, [*responses[:3], changed_labels],
+                                                     run_id=run_id, as_json=True)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(json.loads(again), report)
+
+    def test_unavailable_snapshot_preserves_only_observations_and_marks_unknown_for(self):
+        quiet = [recorded_rule("QuietNow", 10)]
+        stopped = {"event": "stopped", "run_id": "run", "ts": 1039.9}
+        for run_id, captures, unavailable in (
+            (None, [], True),
+            (None, [snapshot(None, 1001, quiet)], True),
+            ("run", [], True),
+            ("run", [snapshot("foreign", 1001, quiet)], True),
+            ("run", [snapshot("run", 1040, quiet)], True),
+            ("run", [stopped, snapshot("run", 1039.8999, quiet)], True),
+            ("run", [snapshot("run", 1039.9001, []), stopped], False),
+            ("run", [snapshot("run", 1000, [])], False),
+        ):
+            with self.subTest(run_id=run_id, captures=captures):
+                identity = {"run_id": run_id} if run_id else {}
+                events = [{"event": "armed", "start": 1000, "end": 1040, **identity},
+                          {"event": "on", "ts": 1000, **identity}, *captures]
+                responses = [
+                    {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 15)]}]},
+                    app_scrapes(400, 1070),
+                    {"result": [series("Seen", "pending", [1010, 1015], variant="old")]},
+                    {"groups": [{"file": "lab.yml", "name": "lab", "rules": [
+                        {"type": "alerting", "name": "Seen", "duration": 120},
+                        {"type": "alerting", "name": "QuietNow", "duration": 10},
+                    ]}]},
+                ]
+                code, output, calls = self.run_result(events, 1200, responses, as_json=True)
+                self.assertEqual(code, 0)
+                report = json.loads(output)
+                self.assertEqual([row["name"] for row in report["alerts"]], ["Seen"])
+                row = report["alerts"][0]
+                self.assertEqual(row["observed_labels"], {"variant": "old"})
+                self.assertEqual((row["configured_for_seconds"], row["longest_new_pending_seconds"]), (None, 10))
+                self.assertEqual(report["rule_snapshot_status"], "unavailable" if unavailable else "captured")
+                self.assertNotIn("/api/v1/rules", [c.args[0] for c in calls])
+                code, output, _ = self.run_result(events, 1200, responses)
+                self.assertEqual(code, 0)
+                self.assertEqual("활성화 시점의 룰 설정 기록이 없어" in output, unavailable)
 
     def test_json_report_is_not_emitted_when_coverage_is_missing(self):
         events = [
@@ -469,7 +565,6 @@ class ResultTests(unittest.TestCase):
                     responses = [
                         {"result": [{"metric": {"__name__": "up"}, "values": values}]},
                         {"result": [series("Ambiguous", "firing", range(1000, 1040, 5))]},
-                        {"groups": []},
                     ]
                     errors = io.StringIO()
                     with redirect_stderr(errors):
@@ -660,7 +755,6 @@ class ResultTests(unittest.TestCase):
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
             app_scrapes(400, 1070),
             {"result": [series("Later", "firing", [1040, 1045])]},
-            {"groups": []},
         ], as_json=True, run_id="old")
         self.assertEqual(code, 0)
         report = json.loads(output)
@@ -685,7 +779,7 @@ class ResultTests(unittest.TestCase):
                 code, output, _ = self.run_result(events, 1100, [
                     {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(405, 1040, 5)]}]},
                     app_scrapes(405, 1070),
-                    {"result": []}, {"groups": []},
+                    {"result": []},
                 ], as_json=as_json)
                 self.assertEqual(code, 0)
                 if as_json:
@@ -739,7 +833,7 @@ class ResultTests(unittest.TestCase):
         code, output, _ = self.run_result(events, 1100, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
             app_scrapes(400, 1070),
-            {"result": []}, {"groups": []},
+            {"result": []},
         ], as_json=True)
         self.assertEqual(code, 0)
         report = json.loads(output)
@@ -781,7 +875,7 @@ class ResultTests(unittest.TestCase):
         code, output, _ = self.run_result(events, 1100, [
             {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
             app_scrapes(400, 1070),
-            {"result": []}, {"groups": []},
+            {"result": []},
         ], as_json=True)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output)["observed_seconds"], 40)

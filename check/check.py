@@ -408,13 +408,12 @@ class RuleAttributionError(ValueError):
     pass
 
 
-def summarize_rules(loaded, series, fault_on, observed_end):
+def summarize_rules(snapshot, series, fault_on, observed_end):
     by_name = {}
-    for (file, group, name), definitions in loaded.items():
-        for rule in definitions:
-            by_name.setdefault(name, []).append(
-                RuleObservations(name, rule.get("labels", {}), rule.get("duration"), file, group)
-            )
+    for definition in snapshot:
+        rule = RuleObservations(definition["name"], definition["labels"], definition["duration"],
+                                definition["file"], definition["group"])
+        by_name.setdefault(rule.name, []).append(rule)
 
     historical = {}
     for row in series:
@@ -427,14 +426,14 @@ def summarize_rules(loaded, series, fault_on, observed_end):
         if name in by_name:
             candidates = [rule for rule in by_name[name] if rule.matches(labels)]
             if len(candidates) != 1:
-                detail = "현재 룰과 일치하지 않음" if not candidates else "여러 룰과 일치함"
+                detail = "활성화 시점의 룰과 일치하지 않음" if not candidates else "활성화 시점의 여러 룰과 일치함"
                 raise RuleAttributionError(
                     f"{name}: {detail}. 관측 라벨 {json.dumps(labels, ensure_ascii=False, sort_keys=True)}. "
                     "룰별 결과를 판정할 수 없음."
                 )
             owner = candidates[0]
         else:
-            # No definition remains to tell expression labels apart from rule labels.
+            # Without a recorded definition, expression labels cannot be distinguished from rule labels.
             key = (name, tuple(sorted(labels.items())))
             if key not in historical:
                 historical[key] = RuleObservations(name, labels)
@@ -546,7 +545,8 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         print(message, file=error_output)
         return 1
     selected_id = armed.get("run_id")
-    first_transition = next((e for e in recent if e["event"] in {"on", "stopped", "replaced"}), None)
+    transitions = iter(recent)
+    first_transition = next((e for e in transitions if e["event"] in {"on", "stopped", "replaced"}), None)
     if first_transition is None or first_transition["event"] != "on":
         if first_transition is not None and first_transition["event"] == "replaced":
             message = "활성화 기록 없이 다른 예약으로 교체됨."
@@ -566,6 +566,15 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
     fault_on = on["ts"]
     ended = [e["ts"] for e in recent if e["event"] in {"off", "stopped", "replaced"} and e["ts"] >= fault_on]
     fault_end = min(armed["end"], *ended) if ended else armed["end"]
+    snapshot = None
+    if selected_id:
+        # Journal order resolves captures and lifecycle transitions within the same millisecond.
+        for event in transitions:
+            if event["event"] in {"off", "stopped", "replaced"}:
+                break
+            if event["event"] == "rule_snapshot" and event["ts"] < armed["end"]:
+                snapshot = event["rules"]
+                break
     observed_end = min(now, fault_end)
     total = observed_end - fault_on
     if total <= 0:
@@ -607,7 +616,7 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         "step": STEP,
     })["result"]
     try:
-        alerts = summarize_rules(loaded_rules(), series, fault_on, observed_end)
+        alerts = summarize_rules(snapshot or [], series, fault_on, observed_end)
     except RuleAttributionError as error:
         print(f"경고: {error}", file=error_output)
         return 1
@@ -616,6 +625,7 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
             "schema_version": 1,
             **({"run_id": selected_id} if selected_id is not None else {}),
             "status": "in_progress" if in_progress else "complete",
+            "rule_snapshot_status": "unavailable" if snapshot is None else "captured",
             "fault_on_ts": fault_on,
             "fault_start_late_seconds": on.get("late_by_s", 0),
             "fault_end_ts": fault_end,
@@ -625,6 +635,8 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
             "alerts": alerts,
         }, ensure_ascii=False, indent=2))
     else:
+        if snapshot is None:
+            print("\n장애 활성화 시점의 룰 설정 기록이 없어 관측된 알람만 표시합니다. 당시 for는 알 수 없습니다.")
         for alert in alerts:
             print_alert(alert, fault_on, total)
         print(f"\n시간은 {STEP}초 간격으로 조회한 근사값이며, 룰 평가 간격의 영향을 받음.")
