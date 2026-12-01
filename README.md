@@ -122,7 +122,11 @@ docker compose run --rm -T check result --json > result.json
 docker compose run --rm -T check result --run RUN_ID --json
 ```
 
-JSON의 `schema_version`은 1입니다. `status`는 `in_progress` 또는 `complete`이며, `observed_seconds`는 실제 집계 구간입니다. `alerts`에 알람 이름별 새 울림 횟수와 울린 시간, Pending 횟수와 최장 시간이 포함됩니다. `_ts`로 끝나는 필드는 Unix 타임스탬프(초)이고, 새 울림이 없으면 `first_new_firing_ts`는 `null`입니다. 판정할 수 없으면 종료 코드가 1이고 오류 메시지는 표준 오류로 출력됩니다.
+JSON의 `schema_version`은 1입니다. `status`는 `in_progress` 또는 `complete`이며, `observed_seconds`는 실제 집계 구간입니다. `alerts`에는 룰별 새 울림 횟수와 울린 시간, Pending 횟수와 최장 시간이 들어갑니다. 한 룰이 여러 인스턴스에서 동시에 울리면 겹친 시간은 한 번만 셉니다. `_ts`로 끝나는 필드는 Unix 타임스탬프(초)이고, 새 울림이 없으면 `first_new_firing_ts`는 `null`입니다.
+
+같은 이름의 룰을 비교할 때는 각 룰에 `variant: fast`, `variant: slow`처럼 값이 다른 고정 라벨을 지정하세요. 텍스트와 JSON 모두 룰마다 한 행을 표시하며, JSON에서는 `labels`, `rule_file`, `rule_group`으로 구분합니다. 파일명·그룹명·`for`는 Prometheus의 `ALERTS` 시계열에 기록되지 않습니다. 관측 라벨로 현재 동명 룰 중 하나를 특정할 수 없거나 현재 룰과 라벨이 일치하지 않으면 판정을 보류합니다. 판정을 보류한 JSON 조회는 표준 오류에 사유를 출력하고 종료 코드 1을 반환합니다.
+
+`configured_for_seconds`는 조회 시점에 로드된 룰의 `for`입니다. 같은 라벨로 `for`만 바꾼 뒤 과거 실행을 조회하면 당시 설정을 복원할 수 없으므로, 실험 설정을 바꾸기 전에 결과를 저장하세요. 현재 룰 목록에서 이름이 사라진 알람은 관측 라벨 조합별로 표시하고 `configured_for_seconds`를 `null`로 둡니다. 이때 남아 있는 라벨은 `observed_labels`에서 확인할 수 있습니다.
 
 결과 계산을 로컬에서 검증하려면 Python 3.12에서 `python3 -m unittest discover -s tests`를 실행하세요. 결제 서비스의 활성화·교체 테스트까지 모두 실행하려면 저장소 루트에서 다음 명령을 사용하세요.
 

@@ -9,9 +9,9 @@ from unittest.mock import patch
 from check import check
 
 
-def series(name, state, timestamps):
+def series(name, state, timestamps, **labels):
     return {
-        "metric": {"alertname": name, "alertstate": state},
+        "metric": {"alertname": name, "alertstate": state, **labels},
         "values": [[ts, "1"] for ts in timestamps],
     }
 
@@ -311,6 +311,136 @@ class ResultTests(unittest.TestCase):
             "observed_seconds": 13,
             "sample_step_seconds": 5,
         })
+
+    def run_rule_report(self, rules, history, *, as_json=True):
+        events = [{"event": "armed", "start": 1000, "end": 1040}, {"event": "on", "ts": 1000}]
+        return self.run_result(events, 1100, [
+            {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 15)]}]},
+            app_scrapes(400, 1070),
+            {"result": history},
+            {"groups": [{"file": "/rules/lab.yml", "name": "lab", "rules": rules}]},
+        ], as_json=as_json)
+
+    def test_same_name_reports_each_rules_pending_firing_and_hold(self):
+        name = "CheckoutFault"
+        fast = {"variant": "fast", "owner": "payments"}
+        slow = {"variant": "slow", "owner": "payments"}
+        rules = [
+            {"type": "alerting", "name": name, "labels": slow, "duration": 180},
+            {"type": "alerting", "name": name, "labels": fast, "duration": 10},
+        ]
+        history = [
+            series(name, "pending", [1000, 1005], endpoint="/a", **fast),
+            series(name, "firing", [1010, 1015], endpoint="/a", **fast),
+            series(name, "firing", [1015, 1020, 1025], endpoint="/b", **fast),
+            series(name, "pending", range(1000, 1040, 5), endpoint="/a", **slow),
+            series(name, "firing", [1040], endpoint="/a", **slow),
+        ]
+
+        code, output, _ = self.run_rule_report(rules, history)
+        self.assertEqual(code, 0)
+        alerts = json.loads(output)["alerts"]
+        self.assertEqual(len(alerts), 2)
+        fields = ("configured_for_seconds", "new_pending_count", "longest_new_pending_seconds",
+                  "new_firing_count", "first_new_firing_ts", "firing_seconds")
+        expected = {"fast": (10, 1, 10, 1, 1010, 20), "slow": (180, 1, 40, 0, None, 0)}
+        for row in alerts:
+            variant = row["labels"]["variant"]
+            self.assertEqual((row["rule_file"], row["rule_group"]), ("lab.yml", "lab"))
+            self.assertEqual(row["labels"], {"owner": "payments", "variant": variant})
+            self.assertEqual(tuple(row[field] for field in fields), expected[variant])
+        self.assertEqual({row["labels"]["variant"] for row in alerts}, set(expected))
+
+        code, output, _ = self.run_rule_report(rules, history, as_json=False)
+        self.assertEqual(code, 0)
+        rows = output.split("\n   " + name)[1:]
+        self.assertEqual(len(rows), 2)
+        fast_text = next(row for row in rows if "fast" in row.splitlines()[0])
+        slow_text = next(row for row in rows if "slow" in row.splitlines()[0])
+        self.assertIn("새 울림 1회 · 장애 중 울린 시간 0분 20초", fast_text)
+        self.assertIn("Pending 1회 · 가장 길게 0분 10초 (설정 for 0분 10초)", fast_text)
+        self.assertIn("장애 중 울림 없음 · Pending 기록만 있음", slow_text)
+        self.assertIn("Pending 1회 · 가장 길게 0분 40초 (설정 for 3분 0초)", slow_text)
+
+    def test_same_name_rule_without_history_is_kept_quiet(self):
+        rules = [
+            {"type": "alerting", "name": "Shared", "labels": {"variant": variant}, "duration": hold}
+            for variant, hold in (("quiet", 120), ("observed", 5))
+        ]
+        code, output, _ = self.run_rule_report(rules, [series("Shared", "firing", [1010], variant="observed")])
+        self.assertEqual(code, 0)
+        rows = json.loads(output)["alerts"]
+        self.assertEqual(len(rows), 2)
+        quiet = next(row for row in rows if row["labels"] == {"variant": "quiet"})
+        self.assertEqual((quiet["new_pending_count"], quiet["new_firing_count"], quiet["firing_seconds"],
+                          quiet["configured_for_seconds"]), (0, 0, 0, 120))
+
+    def test_sibling_pending_does_not_bridge_separate_episodes(self):
+        rules = [
+            {"type": "alerting", "name": "Shared", "labels": {"variant": variant}, "duration": hold}
+            for variant, hold in (("fast", 5), ("slow", 60))
+        ]
+        history = [
+            series("Shared", "pending", [985, 1000, 1020], variant="fast"),
+            series("Shared", "firing", [990, 1005, 1025], variant="fast"),
+            series("Shared", "pending", range(1000, 1030, 5), variant="slow"),
+        ]
+        code, output, _ = self.run_rule_report(rules, history)
+        self.assertEqual(code, 0)
+        alerts = {row["labels"]["variant"]: row for row in json.loads(output)["alerts"]}
+        fields = ("baseline_pending_count", "baseline_first_firing_ts", "new_pending_count",
+                  "longest_new_pending_seconds", "new_firing_count", "firing_seconds")
+        self.assertEqual(tuple(alerts["fast"][key] for key in fields), (1, 990, 2, 5, 2, 10))
+        self.assertEqual(tuple(alerts["slow"][key] for key in fields), (0, None, 1, 30, 0, 0))
+
+    def test_uncertain_rule_identity_withholds_results(self):
+        cases = [
+            ([{"team": "pay"}, {"team": "pay", "tier": "api"}], {"team": "pay", "tier": "api"}),
+            ([{"variant": "fast"}, {"variant": "slow"}], {"variant": "retired"}),
+            ([{"variant": "current"}], {"variant": "retired"}),
+            ([{"tier": "{{ $labels.owner }}"}, {"tier": "{{ $labels.team }}"}], {"tier": "shared"}),
+        ]
+        for labels, observed in cases:
+            rules = [{"type": "alerting", "name": "Ambiguous", "duration": 30, "labels": item} for item in labels]
+            for as_json in (False, True):
+                with self.subTest(labels=labels, as_json=as_json), redirect_stderr(io.StringIO()) as errors:
+                    code, output, _ = self.run_rule_report(
+                        rules, [series("Ambiguous", "pending", [1010], **observed)], as_json=as_json,
+                    )
+                    self.assertEqual(code, 1)
+                    self.assertIn("Ambiguous", errors.getvalue() if as_json else output)
+                    if as_json:
+                        self.assertEqual(output, "")
+
+    def test_removed_rules_use_observed_labels_and_unknown_hold(self):
+        history = [
+            series("Retired", "pending", [1000, 1005], variant="fast", endpoint="/checkout"),
+            series("Retired", "firing", [1010], variant="fast", endpoint="/checkout"),
+            series("Retired", "pending", [1010, 1015], variant="slow", endpoint="/checkout"),
+            series("Retired", "firing", [1040], variant="outside"),
+        ]
+        code, output, _ = self.run_rule_report([], history)
+        self.assertEqual(code, 0)
+        rows = json.loads(output)["alerts"]
+        self.assertEqual(len(rows), 2)
+        observed = {}
+        for row in rows:
+            self.assertIsNone(row["configured_for_seconds"])
+            self.assertEqual(row["observed_labels"]["endpoint"], "/checkout")
+            observed[row["observed_labels"]["variant"]] = (row["longest_new_pending_seconds"],
+                                                          row["new_firing_count"], row["firing_seconds"])
+        self.assertEqual(observed, {"fast": (10, 1, 5), "slow": (10, 0, 0)})
+
+    def test_series_beyond_end_cannot_block_unobserved_sibling_rules(self):
+        rules = [
+            {"type": "alerting", "name": "Shared", "labels": {"team": "pay"}, "duration": 5},
+            {"type": "alerting", "name": "Shared", "labels": {"team": "pay", "tier": "api"}, "duration": 30},
+        ]
+        history = [series("Shared", "firing", [1040], team="pay", tier="api")]
+        code, output, _ = self.run_rule_report(rules, history)
+        self.assertEqual(code, 0)
+        rows = json.loads(output)["alerts"]
+        self.assertCountEqual([(r["configured_for_seconds"], r["new_firing_count"]) for r in rows], [(5, 0), (30, 0)])
 
     def test_json_report_is_not_emitted_when_coverage_is_missing(self):
         events = [
