@@ -48,7 +48,7 @@ class ResultTests(unittest.TestCase):
             {"event": "off", "ts": 1045},
         ]
         code, output, calls = self.run_result(events, 1210, [
-            {"result": [{"values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
             {"result": [
                 series("Restarted", "firing", [990, 995, 1000, 1005, 1025, 1030, 1035]),
                 series("Continuing", "firing", [995, 1000, 1005]),
@@ -64,8 +64,8 @@ class ResultTests(unittest.TestCase):
         self.assertIn("장애 시작 전부터 이어진 울림 있음", output)
         self.assertIn("새 울림 0회 · 장애 중 울린 시간 0분 10초 / 0분 40초", output)
         self.assertNotIn("AtStop", output)
-        self.assertEqual(calls[0].args[1]["start"], 400)
-        self.assertEqual(calls[0].args[1]["end"], 1040)
+        self.assertEqual(calls[0].args[0], "/api/v1/query")
+        self.assertEqual(calls[0].args[1]["time"], 1070)
         self.assertEqual(calls[1].args[1]["start"], 400)
         self.assertEqual(calls[1].args[1]["end"], 1040)
 
@@ -75,7 +75,7 @@ class ResultTests(unittest.TestCase):
             {"event": "on", "ts": 1000},
         ]
         code, output, calls = self.run_result(events, 1017, [
-            {"result": [{"values": [[ts, "1"] for ts in range(400, 1017, 5)]}]},
+            {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1017, 5)]}]},
             {"result": [
                 series("Current", "firing", [1005, 1010, 1015]),
                 series("Earlier", "firing", [900, 905]),
@@ -91,7 +91,7 @@ class ResultTests(unittest.TestCase):
         self.assertIn("가장 길게 0분 7초", output)
         self.assertIn("Earlier\n      장애 전에도 울림 관측", output)
         self.assertEqual(output.count("장애 중 울림 없음"), 2)
-        self.assertEqual(calls[0].args[1]["end"], 1017)
+        self.assertEqual(calls[0].args[1]["time"], 1017)
 
     def test_missing_prometheus_samples_late_in_run_prevent_verdict(self):
         events = [
@@ -100,11 +100,11 @@ class ResultTests(unittest.TestCase):
         ]
         for has_failed_sample in (False, True):
             with self.subTest(has_failed_sample=has_failed_sample):
-                values = [[ts, "1"] for ts in range(400, 1200, 5) if ts != 1120]
+                values = [[ts, "1"] for ts in range(400, 1200, 5) if not 1120 <= ts <= 1150]
                 if has_failed_sample:
                     values.append([1120, "0"])
                 code, output, calls = self.run_result(events, 1210, [
-                    {"result": [{"values": values}]},
+                    {"result": [{"metric": {"__name__": "up"}, "values": values}]},
                 ])
 
                 self.assertEqual(code, 1)
@@ -112,7 +112,7 @@ class ResultTests(unittest.TestCase):
                 self.assertIn("장애 중", output)
                 self.assertNotIn("장애 전 10분", output)
                 self.assertEqual(len(calls), 1)
-                self.assertIn('timestamp(up{job="prometheus"})', calls[0].args[1]["query"])
+                self.assertIn('up|process_start_time_seconds', calls[0].args[1]["query"])
 
     def test_unactivated_latest_reservation_reports_its_state_without_queries(self) -> None:
         previous = [
@@ -162,7 +162,7 @@ class ResultTests(unittest.TestCase):
             {"event": "on", "ts": 1000, "late_by_s": 2},
         ]
         code, output, _ = self.run_result(events, 1013, [
-            {"result": [{"values": [[ts, "1"] for ts in range(400, 1013, 5)]}]},
+            {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1013, 5)]}]},
             {"result": [
                 series("Example", "firing", [995, 1005, 1010]),
                 series("Example", "pending", [990, 1000]),
@@ -234,11 +234,11 @@ class ResultTests(unittest.TestCase):
         for as_json in (False, True):
             for has_failed_sample in (False, True):
                 with self.subTest(as_json=as_json, has_failed_sample=has_failed_sample):
-                    values = [[ts, "1"] for ts in range(400, 1040, 5) if ts != 995]
+                    values = [[ts, "1"] for ts in range(400, 1040, 5) if not 965 <= ts <= 995]
                     if has_failed_sample:
                         values.append([995, "0"])
                     responses = [
-                        {"result": [{"values": values}]},
+                        {"result": [{"metric": {"__name__": "up"}, "values": values}]},
                         {"result": [series("Ambiguous", "firing", range(1000, 1040, 5))]},
                         {"groups": []},
                     ]
@@ -247,17 +247,171 @@ class ResultTests(unittest.TestCase):
                         code, output, calls = self.run_result(events, 1050, responses, as_json=as_json)
                     self.assertEqual(code, 1)
                     diagnostic = errors.getvalue() if as_json else output
-                    self.assertIn(f"장애 전 10분 {check.kst(995)}", diagnostic)
+                    self.assertIn(f"장애 전 10분 {check.kst(990)}", diagnostic)
                     self.assertIn("판정할 수 없음", diagnostic)
                     if as_json:
                         self.assertEqual(output, "")
                     self.assertEqual(len(calls), 1)
 
-    def test_coverage_excludes_only_samples_at_or_after_observation_end(self):
-        response = {"result": [{"values": [[1019.005, "1"]]}]}
-        with patch.object(check, "api", return_value=response):
-            self.assertIsNone(check.first_prometheus_gap(1019.005, 1024.005))
-            self.assertEqual(check.first_prometheus_gap(1019.005, 1024.0054), 1024.005)
+    def test_raw_coverage_boundaries(self):
+        cases = [
+            ([(1019.005, "1")], 1019.005, 1049.005, None),
+            ([(1019.005, "1"), (1049.005, "1")], 1049.005, 1050, None),
+            ([(1019.005, "1"), (1049.005, "1")], 1020, 1050, None),
+            ([(70, "1")], 100, 100.001, 100),
+            ([(70, "1"), (100, "1")], 100, 130, None),
+            ([(70, "1"), (100, "1")], 100, 130.0004, 130),
+            ([(99, "1"), (101, "0"), (102, "1")], 100, 110, 101),
+            ([(99, "1"), (100, "0")], 100, 110, 100),
+            ([(95, "1"), (99, "0"), (101, "1")], 100, 110, 100),
+            ([(101, "1")], 100, 110, 100),
+            ([(69.999, "1"), (101, "1")], 100, 110, 100),
+            ([(99, "1"), (129.001, "1")], 100, 130, 129),
+            ([(99, "1"), (129, "1")], 100, 130, None),
+            ([(100, "1"), (130, "1")], 100, 130.0004, None),
+            ([(100, "1"), (130, "0")], 100, 130, None),
+            ([(100, "1"), (130, "0")], 100, 130.0004, 130),
+            ([(100, "1"), (131, "1")], 100, 131, 130),
+        ]
+        for samples, start, end, expected in cases:
+            with self.subTest(samples=samples, end=end):
+                response = {"result": [{"metric": {"__name__": "up"}, "values": samples}]}
+                with patch.object(check, "api", return_value=response):
+                    gap = check.first_prometheus_gap(start, end)
+                self.assertEqual(None if gap is None else gap.timestamp, expected)
+
+    def test_restart_evidence_is_bounded_by_window_and_query_time(self):
+        cases = [
+            (99, 110, 150, False),
+            (100, 110, 150, True),
+            (109.9999, 125, 150, True),
+            (110, 125, 150, False),
+            (105, 141, 150, False),
+            (105, 120, 115, False),
+            (105, 115, 115, True),
+        ]
+        for process_start, scraped, now, interrupted in cases:
+            with self.subTest(process_start=process_start, scraped=scraped, now=now):
+                response = {"result": [
+                    {"metric": {"__name__": "up"}, "values": [[100, "1"]]},
+                    {"metric": {"__name__": "process_start_time_seconds"},
+                     "values": [[scraped, str(process_start)]]},
+                ]}
+                with patch.object(check, "api", return_value=response) as api, patch.object(check.time, "time", return_value=now):
+                    gap = check.first_prometheus_gap(100, 110)
+                self.assertEqual(gap is not None and gap.reason == "restart", interrupted)
+                self.assertLessEqual(api.call_args.args[1]["time"], now)
+                self.assertLessEqual(api.call_args.args[1]["time"], 140)
+
+    def test_recent_runtime_fallback_before_first_post_restart_scrape(self):
+        response = {"result": [
+            {"metric": {"__name__": "up"}, "values": [[100, "1"]]},
+            {"metric": {"__name__": "process_start_time_seconds"}, "values": [[100, "50"]]},
+        ]}
+        cases = [
+            ({"startTime": "1970-01-01T00:01:45Z"}, "restart"),
+            ({"startTime": "1970-01-01T00:01:50Z"}, None),
+            ({"startTime": "1970-01-01T00:00:50Z"}, None),
+            ({"startTime": None}, "unknown"),
+            (OSError("unavailable"), "unknown"),
+        ]
+        for runtime, expected in cases:
+            with self.subTest(runtime=runtime):
+                with patch.object(check, "api", side_effect=[response, runtime]) as api, patch.object(check.time, "time", return_value=115):
+                    gap = check.first_prometheus_gap(100, 110)
+                self.assertEqual(None if gap is None else gap.reason, expected)
+                self.assertEqual(api.call_args.args[0], "/api/v1/status/runtimeinfo")
+
+    def test_historical_process_samples_do_not_query_current_runtime(self):
+        response = {"result": [
+            {"metric": {"__name__": "up"}, "values": [[100, "1"]]},
+            {"metric": {"__name__": "process_start_time_seconds"}, "values": [[100, "50"]]},
+        ]}
+        with patch.object(check, "api", return_value=response) as api, patch.object(check.time, "time", return_value=200):
+            gap = check.first_prometheus_gap(100, 110)
+        self.assertIsNone(gap)
+        self.assertEqual(api.call_count, 1)
+        self.assertEqual(api.call_args.args[1]["time"], 140)
+        self.assertEqual(api.call_args.args[1]["query"], '{job="prometheus",__name__=~"up|process_start_time_seconds"}[70001ms]')
+
+    def test_jittered_process_epoch_respects_proven_old_process_sample(self):
+        old_sample = 1796153655.793
+        new_sample = 1796153670.798
+        raw_epoch = 1796153655.68
+        cases = [
+            (raw_epoch - 1, raw_epoch, None),
+            (raw_epoch - 1, old_sample, None),
+            (raw_epoch, old_sample, None),
+            (raw_epoch, old_sample + 0.0001, old_sample),
+            (old_sample, new_sample, old_sample),
+            (old_sample + 0.0001, new_sample, old_sample + 0.0001),
+            (new_sample, new_sample + 1, new_sample),
+            (new_sample + 0.0001, new_sample + 1, None),
+        ]
+        for start, end, expected in cases:
+            with self.subTest(start=start, end=end):
+                response = {"result": [
+                    {"metric": {"__name__": "up"}, "values": [[old_sample - 15, "1"], [old_sample, "1"], [new_sample, "1"]]},
+                    {"metric": {"__name__": "process_start_time_seconds"},
+                     "values": [[old_sample, "1796152685.62"], [new_sample, str(raw_epoch)], [new_sample + 15, str(raw_epoch)]]},
+                ]}
+                with patch.object(check, "api", return_value=response), patch.object(check.time, "time", return_value=new_sample + 100):
+                    gap = check.first_prometheus_gap(start, end)
+                self.assertEqual(gap, None if expected is None else check.ObservationGap(expected, "restart"))
+
+    def test_process_epoch_bounds_do_not_cross_series(self):
+        response = {"result": [
+            {"metric": {"__name__": "up"}, "values": [[100, "1"]]},
+            {"metric": {"__name__": "process_start_time_seconds", "instance": "a"}, "values": [[105, "50"]]},
+            {"metric": {"__name__": "process_start_time_seconds", "instance": "b"}, "values": [[110, "101"]]},
+        ]}
+        with patch.object(check, "api", return_value=response), patch.object(check.time, "time", return_value=200):
+            gap = check.first_prometheus_gap(100, 104)
+        self.assertEqual(gap, check.ObservationGap(101, "restart"))
+
+    def test_coexisting_restart_and_gap_report_earliest_interruption(self):
+        events = [
+            {"event": "armed", "start": 1000, "end": 1040},
+            {"event": "on", "ts": 1000},
+        ]
+        cases = [
+            (950, 1010, 950, "coverage", "장애 전 10분"),
+            (1010, 950, 950, "restart", "장애 전 10분"),
+            (1010, 1020, 1010, "coverage", "장애 중"),
+            (1020, 1010, 1010, "restart", "장애 중"),
+            (1010, 1010, 1010, "restart", "장애 중"),
+        ]
+        for gap_at, restarted, expected, reason, period in cases:
+            with self.subTest(gap_at=gap_at, restarted=restarted):
+                # A prolonged missing-scrape interval begins at gap_at, before recovery.
+                response = {"result": [
+                    {"metric": {"__name__": "up"},
+                     "values": [[ts, "1"] for ts in range(400, gap_at - 29, 5)]},
+                    {"metric": {"__name__": "process_start_time_seconds"},
+                     "values": [[1045, str(restarted)]]},
+                ]}
+                with patch.object(check, "api", return_value=response), patch.object(check.time, "time", return_value=1050):
+                    issue = check.first_prometheus_gap(400, 1040)
+                self.assertEqual(issue, check.ObservationGap(expected, reason))
+                code, output, _ = self.run_result(events, 1050, [response])
+                self.assertEqual(code, 1)
+                self.assertIn(f"{period} {check.kst(expected)}", output)
+                self.assertEqual("재시작" in output, reason == "restart")
+
+    def test_restart_failure_emits_no_json(self):
+        events = [
+            {"event": "armed", "start": 1000, "end": 1040},
+            {"event": "on", "ts": 1000},
+        ]
+        response = {"result": [
+            {"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 15)]},
+            {"metric": {"__name__": "process_start_time_seconds"}, "values": [[1045, "1039"]]},
+        ]}
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            code, output, calls = self.run_result(events, 1050, [response], as_json=True)
+        self.assertEqual((code, output, len(calls)), (1, "", 1))
+        self.assertIn("재시작", errors.getvalue())
 
     def test_historical_run_ignores_foreign_events_and_repeated_observations(self):
         events = [
@@ -274,7 +428,7 @@ class ResultTests(unittest.TestCase):
             {"event": "stopped", "run_id": "new", "ts": 1120},
         ]
         code, output, calls = self.run_result(events, 1400, [
-            {"result": [{"values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
             {"result": [series("Later", "firing", [1040, 1045])]},
             {"groups": []},
         ], as_json=True, run_id="old")
@@ -299,7 +453,7 @@ class ResultTests(unittest.TestCase):
         for as_json in (False, True):
             with self.subTest(as_json=as_json):
                 code, output, _ = self.run_result(events, 1100, [
-                    {"result": [{"values": [[ts, "1"] for ts in range(405, 1040, 5)]}]},
+                    {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(405, 1040, 5)]}]},
                     {"result": []}, {"groups": []},
                 ], as_json=as_json)
                 self.assertEqual(code, 0)
@@ -352,7 +506,7 @@ class ResultTests(unittest.TestCase):
             {"event": "off", "run_id": "foreign", "ts": 1010},
         ]
         code, output, _ = self.run_result(events, 1100, [
-            {"result": [{"values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
             {"result": []}, {"groups": []},
         ], as_json=True)
         self.assertEqual(code, 0)
@@ -393,7 +547,7 @@ class ResultTests(unittest.TestCase):
             {"event": "on", "ts": 1000},
         ]
         code, output, _ = self.run_result(events, 1100, [
-            {"result": [{"values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
+            {"result": [{"metric": {"__name__": "up"}, "values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
             {"result": []}, {"groups": []},
         ], as_json=True)
         self.assertEqual(code, 0)
