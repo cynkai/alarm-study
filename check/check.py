@@ -13,6 +13,7 @@ RULES_DIR = "/rules"
 LOG = "/state/fault.log"
 KST = timezone(timedelta(hours=9))
 STEP = 5
+BASELINE_SECONDS = 600
 SELF_SCRAPE_INTERVAL = 15  # prometheus/prometheus.yml
 
 
@@ -157,7 +158,7 @@ def episodes(times):
     return [(a, b + STEP) for a, b in out]
 
 
-def has_prometheus_coverage(start, end):
+def first_prometheus_gap(start: float, end: float) -> float | None:
     # A range query can reuse the last sample after scraping has stopped.
     # Require a successful self-scrape within two configured scrape intervals.
     up = 'up{job="prometheus"}'
@@ -169,8 +170,11 @@ def has_prometheus_coverage(start, end):
         round(float(ts) * 1000)
         for s in series for ts, value in s["values"] if float(value) == 1
     }
-    expected = range(round(start * 1000), round(end * 1000), STEP * 1000)
-    return all(ts in healthy for ts in expected)
+    expected = range(round(start * 1000), round(end * 1000) + 1, STEP * 1000)
+    for ts in expected:
+        if ts not in healthy and ts / 1000 < end:
+            return ts / 1000
+    return None
 
 
 def alert_summary(name, rules, times, fault_on, observed_end):
@@ -268,14 +272,17 @@ def result(as_json=False):
         else:
             print(f"장애 끝:   {kst(fault_end)} (총 {fmt(total)})")
 
-    if not has_prometheus_coverage(fault_on, observed_end):
-        print("\n경고: 집계 구간에 정상 Prometheus 자체 수집 기록이 빠져 있음.", file=error_output)
+    baseline_start = fault_on - BASELINE_SECONDS
+    gap = first_prometheus_gap(baseline_start, observed_end)
+    if gap is not None:
+        period = "장애 전 10분" if gap < fault_on else "장애 중"
+        print(f"\n경고: {period} {kst(gap)}에 정상 Prometheus 자체 수집 기록이 빠져 있음.", file=error_output)
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
     series = api("/api/v1/query_range", {
         "query": "ALERTS",
-        "start": fault_on - 600,
+        "start": baseline_start,
         "end": observed_end,
         "step": STEP,
     })["result"]

@@ -48,7 +48,7 @@ class ResultTests(unittest.TestCase):
             {"event": "off", "ts": 1045},
         ]
         code, output, calls = self.run_result(events, 1210, [
-            {"result": [{"values": [[ts, "1"] for ts in range(1000, 1040, 5)]}]},
+            {"result": [{"values": [[ts, "1"] for ts in range(400, 1040, 5)]}]},
             {"result": [
                 series("Restarted", "firing", [990, 995, 1000, 1005, 1025, 1030, 1035]),
                 series("Continuing", "firing", [995, 1000, 1005]),
@@ -64,7 +64,7 @@ class ResultTests(unittest.TestCase):
         self.assertIn("장애 시작 전부터 이어진 울림 있음", output)
         self.assertIn("새 울림 0회 · 장애 중 울린 시간 0분 10초 / 0분 40초", output)
         self.assertNotIn("AtStop", output)
-        self.assertEqual(calls[0].args[1]["start"], 1000)
+        self.assertEqual(calls[0].args[1]["start"], 400)
         self.assertEqual(calls[0].args[1]["end"], 1040)
         self.assertEqual(calls[1].args[1]["start"], 400)
         self.assertEqual(calls[1].args[1]["end"], 1040)
@@ -75,7 +75,7 @@ class ResultTests(unittest.TestCase):
             {"event": "on", "ts": 1000},
         ]
         code, output, calls = self.run_result(events, 1017, [
-            {"result": [{"values": [[ts, "1"] for ts in range(1000, 1017, 5)]}]},
+            {"result": [{"values": [[ts, "1"] for ts in range(400, 1017, 5)]}]},
             {"result": [
                 series("Current", "firing", [1005, 1010, 1015]),
                 series("Earlier", "firing", [900, 905]),
@@ -100,7 +100,7 @@ class ResultTests(unittest.TestCase):
         ]
         for has_failed_sample in (False, True):
             with self.subTest(has_failed_sample=has_failed_sample):
-                values = [[ts, "1"] for ts in range(1000, 1200, 5) if ts != 1120]
+                values = [[ts, "1"] for ts in range(400, 1200, 5) if ts != 1120]
                 if has_failed_sample:
                     values.append([1120, "0"])
                 code, output, calls = self.run_result(events, 1210, [
@@ -109,6 +109,8 @@ class ResultTests(unittest.TestCase):
 
                 self.assertEqual(code, 1)
                 self.assertIn("판정할 수 없음", output)
+                self.assertIn("장애 중", output)
+                self.assertNotIn("장애 전 10분", output)
                 self.assertEqual(len(calls), 1)
                 self.assertIn('timestamp(up{job="prometheus"})', calls[0].args[1]["query"])
 
@@ -129,7 +131,7 @@ class ResultTests(unittest.TestCase):
             {"event": "on", "ts": 1000, "late_by_s": 2},
         ]
         code, output, _ = self.run_result(events, 1013, [
-            {"result": [{"values": [[1000, "1"], [1005, "1"], [1010, "1"]]}]},
+            {"result": [{"values": [[ts, "1"] for ts in range(400, 1013, 5)]}]},
             {"result": [
                 series("Example", "firing", [995, 1005, 1010]),
                 series("Example", "pending", [990, 1000]),
@@ -192,3 +194,36 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(output, "")
         self.assertIn("판정할 수 없음", errors.getvalue())
         self.assertEqual(len(calls), 1)
+
+    def test_baseline_gap_prevents_new_firing_verdict(self) -> None:
+        events = [
+            {"event": "armed", "start": 1000, "end": 1040, "ts": 999},
+            {"event": "on", "ts": 1000},
+        ]
+        for as_json in (False, True):
+            for has_failed_sample in (False, True):
+                with self.subTest(as_json=as_json, has_failed_sample=has_failed_sample):
+                    values = [[ts, "1"] for ts in range(400, 1040, 5) if ts != 995]
+                    if has_failed_sample:
+                        values.append([995, "0"])
+                    responses = [
+                        {"result": [{"values": values}]},
+                        {"result": [series("Ambiguous", "firing", range(1000, 1040, 5))]},
+                        {"groups": []},
+                    ]
+                    errors = io.StringIO()
+                    with redirect_stderr(errors):
+                        code, output, calls = self.run_result(events, 1050, responses, as_json=as_json)
+                    self.assertEqual(code, 1)
+                    diagnostic = errors.getvalue() if as_json else output
+                    self.assertIn(f"장애 전 10분 {check.kst(995)}", diagnostic)
+                    self.assertIn("판정할 수 없음", diagnostic)
+                    if as_json:
+                        self.assertEqual(output, "")
+                    self.assertEqual(len(calls), 1)
+
+    def test_coverage_excludes_only_samples_at_or_after_observation_end(self):
+        response = {"result": [{"values": [[1019.005, "1"]]}]}
+        with patch.object(check, "api", return_value=response):
+            self.assertIsNone(check.first_prometheus_gap(1019.005, 1024.005))
+            self.assertEqual(check.first_prometheus_gap(1019.005, 1024.0054), 1024.005)
