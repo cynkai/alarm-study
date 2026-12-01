@@ -78,7 +78,9 @@ echo '{"at":"+60","duration_s":600,"parts":[{"type":"error","path":"/pay","rate"
 - `duration_s`: 몇 초 동안 이어질지
 - `parts`: 어떤 장애인지. 위 예시는 결제 서비스(`/pay`) 요청의 50%를 실패시킴
 
-출력 마지막의 `docker compose run --rm fault start ...` 줄을 **통째로** 복사해서 실행하고, 상태를 확인합니다.
+출력 마지막의 `fault start` 명령에는 현재 Compose 프로젝트 이름이 들어갑니다. 실험을 띄운 디렉터리에서 실행하세요. 별도 Compose 파일로 실험 중이라면 같은 `-f` 옵션도 붙이세요.
+
+상태와 결과도 같은 프로젝트에서 확인하세요. 예를 들어 `docker compose -p my-lab up`으로 띄웠다면 아래 명령에도 `-p my-lab`을 넣습니다.
 
 ```bash
 docker compose run --rm fault status
