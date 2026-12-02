@@ -7,7 +7,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -183,8 +183,10 @@ class ObservationGap:
     timestamp: float
     reason: Literal[
         "coverage", "restart", "unknown", "app_coverage", "app_restart",
-        "traffic_silent", "traffic_unknown", "app_boundary",
+        "traffic_silent", "traffic_unknown", "app_boundary", "rule_failure", "rule_coverage", "rule_boundary",
     ] = "coverage"
+    group: str | None = None
+    until: float | None = None
 
 
 def raw_observations(job: str, metrics: str, start: float, query_end: float):
@@ -390,6 +392,86 @@ def first_workload_gap(start: float, end: float) -> ObservationGap | None:
         last_scrape = max(float(ts) for row in raw_app_series(rows, "up") for ts, _ in row["values"])
         delay = max(1.0, last_scrape + SCRAPE_INTERVAL + 0.5 - now)
         time.sleep(min(delay, deadline - now))
+
+
+RULE_GROUP_SIZE = "prometheus_rule_group_rules"
+RULE_FAILURES = "prometheus_rule_evaluation_failures_total"
+
+
+@dataclass
+class RuleScrape:
+    up: float | None = None
+    sizes: dict[str, float] = field(default_factory=dict)
+    failures: dict[str, float] = field(default_factory=dict)
+
+
+def target_rule_gap(scrapes: dict[float, RuleScrape], start: float, end: float) -> ObservationGap | None:
+    leading = max((ts for ts in scrapes if ts <= start), default=None)
+    freshness = 2 * SCRAPE_INTERVAL
+    if leading is None or start - leading > freshness:
+        return ObservationGap(start, "rule_coverage")
+
+    previous_ts = leading
+    previous = {}
+    for ts in sorted(t for t in scrapes if t >= leading):
+        sample = scrapes[ts]
+        if ts >= end and sample.up == 0:
+            continue  # A later successful scrape may still close the window.
+        if ts - previous_ts > freshness or sample.up != 1:
+            return ObservationGap(max(start, previous_ts), "rule_coverage")
+        # Membership is observed on the same self-scrape, including separate recording-only groups.
+        missing = (sample.sizes.keys() ^ sample.failures.keys()) | (previous.keys() - sample.sizes.keys())
+        if missing or not sample.sizes:
+            return ObservationGap(max(start, previous_ts), "rule_coverage", min(missing, default=None))
+        for group, value in sorted(sample.failures.items()):
+            size = sample.sizes[group]
+            if not math.isfinite(size) or size < 0 or not math.isfinite(value) or value < previous.get(group, 0):
+                return ObservationGap(max(start, previous_ts), "rule_coverage", group)
+            if ts != leading and value > previous.get(group, 0):
+                # Counters timestamp the scrapes, not the failed evaluation itself.
+                return ObservationGap(previous_ts, "rule_failure", group, ts)
+        if ts >= end:
+            return None
+        previous_ts, previous = ts, sample.failures
+    if end - previous_ts > freshness:
+        return ObservationGap(previous_ts, "rule_coverage")
+    return ObservationGap(end, "rule_boundary")
+
+
+def rule_evaluation_gap(rows, start: float, end: float) -> ObservationGap | None:
+    targets = {}
+    for row in rows:
+        labels = row["metric"]
+        name = labels["__name__"]
+        if labels.get("job") != "prometheus" or name not in {"up", RULE_GROUP_SIZE, RULE_FAILURES}:
+            continue
+        target = frozenset((k, v) for k, v in labels.items() if k not in {"__name__", "rule_group"})
+        scrapes = targets.setdefault(target, defaultdict(RuleScrape))
+        for ts, value in row["values"]:
+            sample = scrapes[float(ts)]
+            if name == "up":
+                sample.up = float(value)
+            elif group := labels.get("rule_group"):
+                values = sample.sizes if name == RULE_GROUP_SIZE else sample.failures
+                values[group] = float(value)
+    observed = [scrapes for scrapes in targets.values() if scrapes and min(scrapes) < end]
+    if not observed:
+        return ObservationGap(start, "rule_coverage")
+    gaps = (target_rule_gap(scrapes, start, end) for scrapes in observed)
+    return min((gap for gap in gaps if gap), key=lambda gap: gap.timestamp, default=None)
+
+
+def first_rule_evaluation_gap(start: float, end: float) -> ObservationGap | None:
+    deadline = end + 2 * SCRAPE_INTERVAL
+    while True:
+        now = time.time()
+        query_end = math.floor(min(now, deadline) * 1000) / 1000
+        rows = raw_observations("prometheus", f"up|{RULE_GROUP_SIZE}|{RULE_FAILURES}", start, query_end)
+        gap = rule_evaluation_gap(rows, start, end)
+        if gap is None or gap.reason != "rule_boundary" or now >= deadline:
+            return gap
+        last = max(float(ts) for row in rows if row["metric"]["__name__"] == "up" for ts, _ in row["values"])
+        time.sleep(min(max(1.0, last + SCRAPE_INTERVAL + 0.5 - now), deadline - now))
 
 
 @dataclass
@@ -611,6 +693,21 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
             "app_boundary": "집계 종료 시각을 확인할 app 수집 기록이 없음",
         }[gap.reason]
         print(f"\n경고: {period} {kst(gap.timestamp)}에 {reason}.", file=error_output)
+        print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
+        return 1
+
+    rule_gap = first_rule_evaluation_gap(baseline_start, observed_end)
+    if rule_gap is not None:
+        group = f" ({rule_gap.group})" if rule_gap.group else ""
+        if rule_gap.until is not None:
+            print(f"경고: 룰 그룹{group}의 평가 실패 횟수가 {kst(rule_gap.timestamp)} ~ {kst(rule_gap.until)} "
+                  "두 수집 시각 사이에 증가했습니다.", file=error_output)
+        elif rule_gap.reason == "rule_boundary":
+            print(f"경고: 집계 종료 시각 {kst(observed_end)}을 확인할 Prometheus 룰 그룹 수집 기록이 없습니다.",
+                  file=error_output)
+        else:
+            print(f"경고: {kst(rule_gap.timestamp)}에 룰 그룹{group}의 평가 실패 카운터가 연속해서 수집됐는지 확인할 수 없습니다.",
+                  file=error_output)
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
