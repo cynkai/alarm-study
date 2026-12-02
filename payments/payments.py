@@ -14,6 +14,11 @@ from threading import Lock, Thread
 
 from flask import Flask, jsonify, request
 
+if __package__:
+    from . import rule_evidence
+else:
+    import rule_evidence
+
 STATE = "/state/active.json"
 LOG = "/state/fault.log"
 PROM = os.environ.get("PROM_URL", "http://prometheus:9090")
@@ -146,7 +151,7 @@ def add_evaluation_groups(alerts, producers):
                             return None
                     for labels, group_key, upstream in producers:
                         if all(could_match(m, labels) for m in matchers):
-                            matched.add((group_key, upstream))
+                            matched.add((group_key, labels["__name__"], upstream))
                 return matched
         except (OSError, HTTPException, KeyError, TypeError, ValueError, RecursionError):
             pass
@@ -156,7 +161,7 @@ def add_evaluation_groups(alerts, producers):
         # A template query can change an alert instance's labels independently of the main expression.
         if any("{{" in value and "query" in value for value in alert["labels"].values()):
             continue
-        groups = {own_group}
+        rules_by_group = {own_group: {alert["name"]}}
         queries = [expression]
         visited = set()
         while queries:
@@ -167,11 +172,12 @@ def add_evaluation_groups(alerts, producers):
             matched = inputs(query)
             if matched is None:
                 break  # Preserve the alert settings, but do not claim proven independence.
-            for group_key, upstream in matched:
-                groups.add(group_key)
+            for group_key, name, upstream in matched:
+                rules_by_group.setdefault(group_key, set()).add(name)
                 queries.append(upstream)
         else:
-            alert["evaluation_groups"] = sorted(groups)
+            alert["evaluation_groups"] = sorted(rules_by_group)
+            alert["evaluation_rules"] = {group: sorted(rules_by_group[group]) for group in alert["evaluation_groups"]}
 
 
 def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
@@ -224,22 +230,29 @@ def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
 
 def save_rule_snapshot(run_id: str, activated_at: float, event: str, snapshot: tuple[float, list[dict]]) -> bool:
     reload_ts, rules = snapshot
+    return save_rule_event(run_id, activated_at, {"event": event, "reload_ts": reload_ts, "rules": rules})
+
+
+def save_rule_event(run_id: str, activated_at: float, details: dict) -> bool:
+    global _observation
     captured_at = time.time()
     try:
-        with open(LOG, "a+b", buffering=0) as log:
+        with _lock, open(LOG, "a+b", buffering=0) as log:
             fcntl.flock(log, fcntl.LOCK_EX)
             state = load_state()
             if not state or state.get("run_id") != run_id:
                 return False
-            if not activated_at <= captured_at <= time.time() < state["end"] or observed_event(log, state) != "on":
+            size = os.fstat(log.fileno()).st_size
+            if (not activated_at <= captured_at <= time.time() < state["end"]
+                    or cached_event(log, state, run_id, size) != "on"):
                 return False
-            if event == "rule_dependencies":
+            if details["event"] == "rule_dependencies":
                 last = latest_rule_snapshot(log, run_id)
                 if last is None:
                     return False
-                if last["reload_ts"] >= reload_ts:
+                if last["reload_ts"] >= details["reload_ts"]:
                     return True  # Another payments worker already recorded this or a newer epoch.
-            record = {"event": event, "run_id": run_id, "ts": captured_at, "reload_ts": reload_ts, "rules": rules}
+            record = {"run_id": run_id, "ts": captured_at, **details}
             line = (json.dumps(record) + "\n").encode()
             checkpoint = log.seek(0, os.SEEK_END)
             try:
@@ -248,6 +261,8 @@ def save_rule_snapshot(run_id: str, activated_at: float, event: str, snapshot: t
             except OSError:
                 log.truncate(checkpoint)
                 raise
+            # An evidence record extends the journal without changing the fault's state.
+            _observation = (run_id, checkpoint + len(line), "on")
             return True
     except OSError as error:
         app.logger.warning("알람 룰 기록을 저장하지 못함: %s", error)
@@ -255,6 +270,10 @@ def save_rule_snapshot(run_id: str, activated_at: float, event: str, snapshot: t
 
 
 def watch_rule_dependencies(run_id: str, activated_at: float, previous_reload: float) -> None:
+    try:
+        Thread(target=watch_rule_failures, args=(run_id, activated_at), daemon=True).start()
+    except RuntimeError as error:
+        app.logger.warning("룰별 실패 기록을 시작하지 못함: %s", error)
     while True:
         time.sleep(RELOAD_POLL_SECONDS)
         state = load_state()
@@ -272,6 +291,23 @@ def watch_rule_dependencies(run_id: str, activated_at: float, previous_reload: f
         if not save_rule_snapshot(run_id, activated_at, "rule_dependencies", snapshot):
             return
         previous_reload = current
+
+
+def watch_rule_failures(run_id: str, activated_at: float) -> None:
+    checkpoints = {}
+    while True:
+        state = load_state()
+        if not state or state.get("run_id") != run_id or time.time() >= state["end"]:
+            return
+        try:
+            checkpoints, events = rule_evidence.observe(PROM, checkpoints)
+        except (OSError, HTTPException, ValueError, OverflowError, KeyError, TypeError):
+            checkpoints = {}
+        else:
+            for details in events:
+                if not save_rule_event(run_id, activated_at, details):
+                    return
+        time.sleep(0.6)
 
 
 def record_rule_snapshot(run_id: str, activated_at: float) -> None:
@@ -300,6 +336,12 @@ def resume_rule_watch(run_id: str, now: float) -> None:
         watch_rule_dependencies(run_id, now, last["reload_ts"])
 
 
+def cached_event(log, state, identity, size):
+    if _observation is not None and _observation[:2] == (identity, size):
+        return _observation[2]
+    return observed_event(log, state)
+
+
 def active_parts():
     global _observation, _watched_run
     worker = None
@@ -311,10 +353,7 @@ def active_parts():
             return []
         identity = s.get("run_id") or (s["start"], s["end"], s.get("sha256"))
         size = os.fstat(log.fileno()).st_size
-        if _observation is None or _observation[:2] != (identity, size):
-            previous = observed_event(log, s)
-        else:
-            previous = _observation[2]
+        previous = cached_event(log, s, identity, size)
         now = time.time()
         on = s["start"] <= now < s["end"] and previous not in {"off", "stopped", "replaced"}
         event = None

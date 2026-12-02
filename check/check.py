@@ -7,6 +7,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -190,6 +191,7 @@ class ObservationGap:
     # Attribution evidence is separate from the first gap shown to the user.
     reload_epochs: frozenset[float | None] = field(default=frozenset(), compare=False)
     reload_window: tuple[float, float] | None = field(default=None, compare=False)
+    rule: str | None = None
 
 
 def raw_observations(job: str, metrics: str, start: float, query_end: float):
@@ -400,17 +402,129 @@ def first_workload_gap(start: float, end: float) -> ObservationGap | None:
 RULE_GROUP_SIZE = "prometheus_rule_group_rules"
 RULE_FAILURES = "prometheus_rule_evaluation_failures_total"
 RULE_RELOAD = "prometheus_config_last_reload_success_timestamp_seconds"
+PROCESS_START = "process_start_time_seconds"
 
 
 @dataclass
 class RuleScrape:
     up: float | None = None
     reload_ts: float | None = None
+    process_start: float | None = None
     sizes: dict[str, float] = field(default_factory=dict)
     failures: dict[str, float] = field(default_factory=dict)
 
 
-def target_rule_gaps(scrapes: dict[float, RuleScrape], start: float, end: float):
+@dataclass(frozen=True)
+class FailureRound:
+    start: float
+    end: float
+    reload_ts: float
+    first: int
+    last: int
+    rules: frozenset[str]
+
+    @classmethod
+    def from_event(cls, event):
+        first, last = event.get("first_failure"), event.get("last_failure")
+        names = event.get("rules")
+        times = [event.get(k) for k in ("process_start", "reload_ts", "evaluation_ts", "evaluation_end", "ts")]
+        if (type(first) is not int or type(last) is not int or not 0 < first <= last
+                or not isinstance(names, list) or not names or len(names) > last - first + 1
+                or not all(isinstance(name, str) and name for name in names)
+                or not all(type(t) in (int, float) and math.isfinite(t) for t in times)
+                or not 0 < times[0] <= times[1] <= times[2] <= times[3] <= times[4]):
+            return None
+        return cls(times[2], times[3], times[1], first, last, frozenset(names))
+
+
+@dataclass
+class CounterHistory:
+    rounds: list[FailureRound] = field(default_factory=list)
+    # New reload timestamp -> (previous reload timestamp, unchanged counter).
+    bridges: dict[float, set[tuple[float, int]]] = field(default_factory=lambda: defaultdict(set))
+
+    def between(self, lower, upper):
+        first = bisect_right(self.rounds, lower, key=lambda r: r.start)
+        stop = bisect_right(self.rounds, upper, lo=first, key=lambda r: r.start)
+        return self.rounds[first:stop]
+
+    def ordinal_ranges(self, previous, current, before, after):
+        # The same group key may have been deleted and recreated with reused ordinals.
+        limits = {}
+        while current > previous:
+            links = self.bridges.get(current, ())
+            if len(links) != 1:
+                return {}
+            prior_epoch, count = next(iter(links))
+            if not before <= count <= after:
+                return {}
+            limits[current] = (count, after)
+            current, after = prior_epoch, count
+        limits[previous] = (before, after)
+        return limits if current == previous else {}
+
+
+def run_rule_evidence(run_id):
+    histories = defaultdict(CounterHistory)
+    active = False
+    with open(LOG) as log:
+        if os.name == "posix":
+            fcntl.flock(log, fcntl.LOCK_SH)
+        for line in log:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if event.get("run_id") != run_id:
+                continue
+            kind = event["event"]
+            if kind in {"off", "stopped", "replaced"}:
+                break
+            if kind == "on":
+                active = True
+            if not active or not isinstance(event.get("group"), str):
+                continue
+            if kind == "rule_failures":
+                record = FailureRound.from_event(event)
+                if record is not None:
+                    histories[event["group"], event["process_start"]].rounds.append(record)
+            elif kind == "rule_counter_continuity":
+                previous, epoch = event.get("previous_reload_ts"), event.get("reload_ts")
+                process, count = event.get("process_start"), event.get("failures")
+                times = (process, previous, epoch, event.get("ts"))
+                if (all(type(t) in (int, float) and math.isfinite(t) for t in times)
+                        and 0 < process <= previous < epoch <= event["ts"] and type(count) is int and count >= 0):
+                    histories[event["group"], process].bridges[epoch].add((previous, count))
+    for history in histories.values():
+        history.rounds = sorted(set(history.rounds), key=lambda r: r.start)
+    return histories
+
+
+def failing_rules(history, records, group, previous, current, lower, upper, start, end):
+    """Reconcile every failure-counter increment between these two self-scrapes."""
+    if not history or not previous.process_start or previous.process_start != current.process_start:
+        return None
+    if not previous.reload_ts or not current.reload_ts:
+        return None
+    count = previous.failures.get(group)
+    if count is None:
+        return None
+    limits = history.ordinal_ranges(previous.reload_ts, current.reload_ts, count, current.failures[group])
+    names = set()
+    for record in records:
+        bounds = limits.get(record.reload_ts)
+        if (not bounds or not bounds[0] < record.first <= record.last <= bounds[1] or record.first != count + 1
+                or not record.start <= record.end <= upper
+                or not previous.reload_ts <= record.reload_ts <= min(current.reload_ts, record.start)
+                or (record.reload_ts != previous.reload_ts and record.reload_ts <= lower)
+                or (current.reload_ts <= record.start and record.reload_ts != current.reload_ts)):
+            return None
+        if record.start < end and record.end >= start:
+            names.update(record.rules)
+        count = record.last
+    return names if count == current.failures[group] else None
+
+
+def target_rule_gaps(scrapes: dict[float, RuleScrape], start: float, end: float, evidence):
     leading = max((ts for ts in scrapes if ts <= start), default=None)
     freshness = 2 * SCRAPE_INTERVAL
     if leading is None or start - leading > freshness:
@@ -421,6 +535,12 @@ def target_rule_gaps(scrapes: dict[float, RuleScrape], start: float, end: float)
     previous = scrapes[leading]
     known_groups = set()
     last_issue = {}
+    seen_epochs = defaultdict(set)
+    for (_, process), history in evidence.items():
+        seen_epochs[process].update(r.reload_ts for r in history.rounds)
+        for epoch, links in history.bridges.items():
+            seen_epochs[process].add(epoch)
+            seen_epochs[process].update(prior for prior, _ in links)
     for ts in sorted(t for t in scrapes if t >= leading):
         sample = scrapes[ts]
         if ts >= end and sample.up == 0:
@@ -432,18 +552,28 @@ def target_rule_gaps(scrapes: dict[float, RuleScrape], start: float, end: float)
         epochs = {previous.reload_ts}
         if sample.reload_ts is None or sample.reload_ts < end:
             epochs.add(sample.reload_ts)
-        epochs = frozenset(epochs)
         window = max(start, previous_ts), max(start, min(ts, end))
+        epochs.update(epoch for epoch in seen_epochs[sample.process_start] if window[0] < epoch < window[1])
+        epochs = frozenset(epochs)
         current_groups = sample.sizes.keys() | sample.failures.keys()
         for group in current_groups | known_groups:
             size = sample.sizes.get(group, math.nan)
             value = sample.failures.get(group, math.nan)
             prior = previous.failures.get(group, math.nan) if group in known_groups else 0
+            history = evidence.get((group, sample.process_start))
+            records = history.between(previous_ts, ts) if history else ()
             if not all(math.isfinite(v) and v >= 0 for v in (size, value, prior)) or value < prior:
-                last_issue[group] = ObservationGap(max(start, previous_ts), "rule_coverage", group)
+                last_issue[group, None] = ObservationGap(max(start, previous_ts), "rule_coverage", group)
             elif ts != leading and value > prior:
                 # Counters timestamp the scrapes, not the failed evaluation itself.
-                last_issue[group] = ObservationGap(previous_ts, "rule_failure", group, ts)
+                names = failing_rules(history, records, group, previous, sample, previous_ts, ts, start, end)
+                owners = (None,) if names is None else sorted(names)
+                for name in owners:
+                    last_issue[group, name] = ObservationGap(previous_ts, "rule_failure", group, ts, rule=name)
+            elif previous.reload_ts != sample.reload_ts and any(
+                    r.start < end and start <= r.end <= ts for r in records):
+                # A reset across a reload can mask a witnessed failure even on a flat raw counter.
+                last_issue[group, None] = ObservationGap(max(start, previous_ts), "rule_coverage", group)
         # A later range or offset selector can still read the earlier missing samples.
         for issue in last_issue.values():
             yield replace(issue, reload_epochs=epochs, reload_window=window)
@@ -460,16 +590,16 @@ def target_rule_gaps(scrapes: dict[float, RuleScrape], start: float, end: float)
 def first_group_gaps(gaps):
     first = {}
     for gap in gaps:
-        first.setdefault(gap.group, gap)
+        first.setdefault((gap.group, gap.rule), gap)
     return list(first.values())
 
 
-def observed_rule_gaps(rows, start: float, end: float) -> list[ObservationGap]:
+def observed_rule_gaps(rows, start: float, end: float, evidence=None) -> list[ObservationGap]:
     targets = {}
     for row in rows:
         labels = row["metric"]
         name = labels["__name__"]
-        if labels.get("job") != "prometheus" or name not in {"up", RULE_GROUP_SIZE, RULE_FAILURES, RULE_RELOAD}:
+        if labels.get("job") != "prometheus" or name not in {"up", RULE_GROUP_SIZE, RULE_FAILURES, RULE_RELOAD, PROCESS_START}:
             continue
         target = frozenset((k, v) for k, v in labels.items() if k not in {"__name__", "rule_group"})
         scrapes = targets.setdefault(target, defaultdict(RuleScrape))
@@ -477,6 +607,8 @@ def observed_rule_gaps(rows, start: float, end: float) -> list[ObservationGap]:
             sample = scrapes[float(ts)]
             if name == "up":
                 sample.up = float(value)
+            elif name == PROCESS_START:
+                sample.process_start = float(value)
             elif name == RULE_RELOAD:
                 epoch = float(value)
                 if math.isfinite(epoch) and 0 < epoch <= float(ts):
@@ -487,18 +619,25 @@ def observed_rule_gaps(rows, start: float, end: float) -> list[ObservationGap]:
     observed = [scrapes for scrapes in targets.values() if scrapes and min(scrapes) < end]
     if not observed:
         return [ObservationGap(start, "rule_coverage")]
-    gaps = (gap for scrapes in observed for gap in target_rule_gaps(scrapes, start, end))
+    # The live observer reads one Prometheus process. Multiple self-targets are ambiguous.
+    evidence = evidence if len(observed) == 1 and evidence else {}
+    gaps = (gap for scrapes in observed for gap in target_rule_gaps(scrapes, start, end, evidence))
     return sorted(gaps, key=lambda g: (g.reload_window or (g.timestamp, g.timestamp), g.timestamp, g.group or ""))
 
 
-def rule_evaluation_gaps(start: float, end: float) -> list[ObservationGap]:
+def rule_evaluation_gaps(start: float, end: float, run_id=None) -> list[ObservationGap]:
     deadline = end + 2 * SCRAPE_INTERVAL
     while True:
         now = time.time()
         query_end = math.floor(min(now, deadline) * 1000) / 1000
-        rows = raw_observations("prometheus", f"up|{RULE_GROUP_SIZE}|{RULE_FAILURES}|{RULE_RELOAD}", start, query_end)
+        rows = raw_observations("prometheus", f"up|{RULE_GROUP_SIZE}|{RULE_FAILURES}|{RULE_RELOAD}|{PROCESS_START}", start, query_end)
         gaps = observed_rule_gaps(rows, start, end)
         if now >= deadline or not any(gap.reason == "rule_boundary" for gap in gaps):
+            if run_id and not any(gap.group is None for gap in gaps):
+                # Receipts can arrive while the CLI waits for the closing self-scrape.
+                evidence = run_rule_evidence(run_id)
+                if evidence:
+                    return observed_rule_gaps(rows, start, end, evidence)
             return gaps
         last = max(float(ts) for row in rows if row["metric"]["__name__"] == "up" for ts, _ in row["values"])
         time.sleep(min(max(1.0, last + SCRAPE_INTERVAL + 0.5 - now), deadline - now))
@@ -544,9 +683,13 @@ def alert_evaluation_gaps(snapshot, epochs, gaps):
         for rule in snapshot:
             identity = alert_identity(rule)
             for epoch in relevant or {None}:
-                groups = epochs.get(epoch, {}).get(identity)
-                if not groups or gap.group in groups:
-                    affected[identity].setdefault(gap.group, gap)
+                definition = epochs.get(epoch, {}).get(identity) or {}
+                groups = definition.get("evaluation_groups")
+                if groups and gap.group not in groups:
+                    continue
+                names = definition.get("evaluation_rules", {}).get(gap.group)
+                if not groups or not names or not gap.rule or gap.rule in names:
+                    affected[identity].setdefault((gap.group, gap.rule), gap)
                     break
     return {key: tuple(groups.values()) for key, groups in affected.items()}
 
@@ -554,6 +697,8 @@ def alert_evaluation_gaps(snapshot, epochs, gaps):
 def gap_message(gap):
     group = f" ({gap.group})" if gap.group else ""
     if gap.reason == "rule_failure":
+        if gap.rule:
+            return f"룰 그룹{group}에서 {gap.rule} 평가 실패를 {kst(gap.timestamp)} ~ {kst(gap.until)} 사이에 확인했습니다."
         return f"룰 그룹{group}의 평가 실패 횟수가 {kst(gap.timestamp)} ~ {kst(gap.until)} 두 수집 시각 사이에 증가했습니다."
     if gap.reason == "rule_boundary":
         return f"집계 종료 시각 {kst(gap.timestamp)}을 확인할 Prometheus 룰 그룹 수집 기록이 없습니다."
@@ -606,7 +751,7 @@ def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gap
             report = {
                 "name": rule.name, "configured_for_seconds": rule.duration, "evaluation_status": "withheld",
                 "evaluation_gaps": [{"reason": g.reason, "group": g.group, "timestamp": g.timestamp,
-                                     "until": g.until} for g in issues],
+                                     "until": g.until, **({"rule": g.rule} if g.rule else {})} for g in issues],
             }
         else:
             report = alert_summary(rule, fault_on, observed_end)
@@ -752,7 +897,7 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
                 graph = {}
                 for rule in event["rules"]:
                     key = alert_identity(rule)
-                    graph[key] = None if key in graph else rule.get("evaluation_groups")
+                    graph[key] = None if key in graph else rule
                 epochs[epoch] = graph
     observed_end = min(now, fault_end)
     total = observed_end - fault_on
@@ -788,7 +933,7 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
-    rule_gaps = rule_evaluation_gaps(baseline_start, observed_end)
+    rule_gaps = rule_evaluation_gaps(baseline_start, observed_end, selected_id)
     first_gaps = first_group_gaps(rule_gaps)
     global_gaps = [gap for gap in first_gaps if gap.group is None]
     affected = alert_evaluation_gaps(snapshot or [], epochs, rule_gaps)

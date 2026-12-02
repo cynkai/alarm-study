@@ -154,7 +154,8 @@ class PaymentsLifecycleTests(LifecycleFixture):
                      if record["event"] == "rule_snapshot"}
         self.assertEqual(snapshots[run], [
             {"file": "shop.yml", "group": "shop", "name": "Checkout", "duration": hold, "labels": {"variant": label},
-             "evaluation_groups": ["/etc/prometheus/rules/shop.yml;shop"]}
+             "evaluation_groups": ["/etc/prometheus/rules/shop.yml;shop"],
+             "evaluation_rules": {"/etc/prometheus/rules/shop.yml;shop": ["Checkout"]}}
             for label, hold in (("fast", 20), ("slow", 180))
         ])
         self.assertEqual([r["duration"] for r in snapshots[later]], [60, 180])
@@ -193,9 +194,14 @@ class PaymentsLifecycleTests(LifecycleFixture):
         rows = {row["name"]: row for row in rules}
         for name in ("Chain", "Regex"):
             self.assertEqual(rows[name]["evaluation_groups"], [p + ";same" for p in ("/a.yml", "/b.yml", "/c.yml", "/d.yml")])
+            self.assertEqual(rows[name]["evaluation_rules"], {
+                "/a.yml;same": [name], "/b.yml;same": ["derived"],
+                "/c.yml;same": ["upstream"], "/d.yml;same": ["upstream"],
+            })
         self.assertEqual(rows["Direct"]["evaluation_groups"], ["/a.yml;same"])
         for name in ("Uncertain", "Synthetic", "Template"):
             self.assertNotIn("evaluation_groups", rows[name])
+            self.assertNotIn("evaluation_rules", rows[name])
             self.assertEqual(rows[name]["duration"], 3)
         parsed_queries = [call.args[0] for call in self.rules_api.call_args_list if "/parse_query?" in call.args[0]]
         self.assertEqual(len(parsed_queries), len(set(parsed_queries)))
@@ -241,6 +247,26 @@ class PaymentsLifecycleTests(LifecycleFixture):
             with self.subTest(rule=rule["name"]):
                 expected = ["alerts", *cases[rule["name"]]]
                 self.assertEqual(rule["evaluation_groups"], sorted("/r;" + group for group in expected))
+
+    def test_two_recording_rules_in_one_group_are_tracked_by_name(self):
+        self.rules["data"]["groups"] = [{"file": "/r", "name": "shared", "rules": [
+            {"type": "recording", "name": "errors_a", "query": "raw"},
+            {"type": "recording", "name": "errors_b", "query": "raw"},
+            {"type": "recording", "name": "alias_b", "query": "errors_b"},
+            {"type": "alerting", "name": "ViaA", "query": "errors_a", "duration": 0},
+            {"type": "alerting", "name": "ViaB", "query": "alias_b", "duration": 0},
+            {"type": "alerting", "name": "Both", "query": "either", "duration": 0},
+        ]}]
+        self.parsed = {name: {"type": "vectorSelector", "matchers": [
+            {"name": "__name__", "type": "=", "value": name},
+        ]} for name in ("raw", "errors_a", "errors_b", "alias_b")}
+        self.parsed["either"] = {"type": "binaryExpr", "lhs": self.parsed["errors_a"], "rhs": self.parsed["errors_b"]}
+        _, rows = payments.rule_snapshot(1000)
+        self.assertEqual({r["name"]: r["evaluation_rules"] for r in rows}, {
+            "ViaA": {"/r;shared": ["ViaA", "errors_a"]},
+            "ViaB": {"/r;shared": ["ViaB", "alias_b", "errors_b"]},
+            "Both": {"/r;shared": ["Both", "errors_a", "errors_b"]},
+        })
 
     def test_watcher_records_changed_and_restored_graphs_under_their_validated_reload_epochs(self):
         alert = {"type": "alerting", "name": "Checkout", "query": "requests", "duration": 3}
