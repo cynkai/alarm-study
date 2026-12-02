@@ -1,8 +1,10 @@
 import io
+import json
 import unittest
 from contextlib import redirect_stdout
 from subprocess import CompletedProcess
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import mock_open, patch
 
 from check import check
 
@@ -41,21 +43,8 @@ class RuleTests(unittest.TestCase):
 
         self.assertEqual(set(check.metric_names(parsed)), {"http_requests_total", "up"})
 
-    def test_recording_only_setup_fails_before_reloading(self):
-        with (
-            patch.object(check, "rule_files", return_value=["recording.yaml"]),
-            patch.object(check, "alert_rules", return_value=[]),
-            patch.object(check.subprocess, "run", return_value=CompletedProcess([], 0)),
-            patch.object(check, "reload_prometheus") as reload,
-            redirect_stdout(io.StringIO()) as output,
-        ):
-            self.assertEqual(check.check_rules(), 1)
-
-        self.assertIn("알람 룰이 없음", output.getvalue())
-        reload.assert_not_called()
-
-    def check_shared_rules(self, *snapshots):
-        expected = [("lab", "Shared", "vector(1)"), ("lab", "Shared", "vector(2)")]
+    def check_lab_rules(self, declared, *snapshots, known=()):
+        document = {"groups": [{"name": "lab", "rules": declared}]}
         elapsed = 0
         polls = 0
 
@@ -71,15 +60,22 @@ class RuleTests(unittest.TestCase):
                 polls += 1
                 return {"groups": [{"file": "/rules/lab.yml", "name": "lab", "rules": rules}]}
             if path == "/api/v1/parse_query":
-                return {"type": "call", "func": {"name": "vector"}}
+                expr = params["query"]
+                if expr.startswith("vector("):
+                    return {"type": "call", "func": {"name": "vector"}}
+                if expr == "up + on() up":
+                    up = {"type": "vectorSelector", "matchers": [{"name": "__name__", "type": "=", "value": "up"}]}
+                    return {"type": "binaryExpr", "lhs": up, "rhs": up}
+                return {"type": "vectorSelector", "matchers": [{"name": "__name__", "type": "=", "value": expr}]}
             self.assertEqual(path, "/api/v1/label/__name__/values")
-            return []
+            return list(known)
 
         with (
             patch.object(check, "rule_files", return_value=["/rules/lab.yml"]),
-            patch.object(check, "alert_rules", return_value=expected),
+            patch.object(check, "open", mock_open(read_data=json.dumps(document)), create=True),
+            patch.dict("sys.modules", {"yaml": SimpleNamespace(safe_load=json.load)}),
             patch.object(check.subprocess, "run", return_value=CompletedProcess([], 0)),
-            patch.object(check, "reload_prometheus"),
+            patch.object(check, "reload_prometheus") as reload,
             patch.object(check, "api", side_effect=api),
             patch.object(check.time, "time", side_effect=lambda: elapsed),
             patch.object(check.time, "monotonic", side_effect=lambda: elapsed),
@@ -87,7 +83,20 @@ class RuleTests(unittest.TestCase):
             redirect_stdout(io.StringIO()) as output,
         ):
             code = check.check_rules()
+        if snapshots:
+            reload.assert_called_once()
+        else:
+            reload.assert_not_called()
         return code, output.getvalue(), polls
+
+    def check_shared_rules(self, *snapshots):
+        declared = [{"alert": "Shared", "expr": expr} for expr in ("vector(1)", "vector(2)")]
+        return self.check_lab_rules(declared, *snapshots)
+
+    def test_recording_only_setup_fails_before_reloading(self):
+        code, output, polls = self.check_lab_rules([{"record": "derived", "expr": "up"}])
+        self.assertEqual((code, polls), (1, 0))
+        self.assertIn("알람 룰이 없음", output)
 
     @staticmethod
     def rule(variant, health="ok"):
@@ -119,3 +128,35 @@ class RuleTests(unittest.TestCase):
         )
         self.assertEqual((code, polls), (1, 2))
         self.assertIn("many-to-many matching not allowed", output)
+
+    def test_recording_rule_health_is_checked_even_if_its_output_exists(self):
+        recording = {"type": "recording", "name": "derived", "health": "unknown"}
+        alert = self.rule("healthy")
+        for health, expected_code in (("err", 1), ("ok", 0)):
+            with self.subTest(health=health):
+                error = "many-to-many matching not allowed" if health == "err" else ""
+                expr = "up + on() up" if health == "err" else "up"
+                declared = [{"record": "derived", "expr": expr}, {"alert": "Shared", "expr": "derived"}]
+                evaluated = {**recording, "health": health, "lastError": error}
+                code, output, polls = self.check_lab_rules(
+                    declared, [recording, alert], [evaluated, alert], known=("up", "derived"),
+                )
+                self.assertEqual((code, polls), (expected_code, 2))
+                if error:
+                    self.assertIn(error, output)
+                    self.assertTrue(any("derived" in line and error in line for line in output.splitlines()))
+
+    def test_recording_input_typo_is_reported_even_when_alert_sees_old_output(self):
+        declared = [{"record": "derived", "expr": "typo_total"}, {"alert": "Shared", "expr": "derived"}]
+        loaded = [{"type": "recording", "name": "derived", "health": "ok"}, self.rule("healthy")]
+        code, output, _ = self.check_lab_rules(declared, loaded, known=("derived",))
+        self.assertEqual(code, 1)
+        self.assertIn("없는 지표 typo_total", output)
+
+    def test_same_name_alert_cannot_cover_missing_recording_rule(self):
+        declared = [{"record": "Shared", "expr": "up"}, {"alert": "Shared", "expr": "up"}]
+        for loaded in ([self.rule("one")], [self.rule("one"), self.rule("two")]):
+            with self.subTest(loaded=loaded):
+                code, output, _ = self.check_lab_rules(declared, loaded, known=("up",))
+                self.assertEqual(code, 1)
+                self.assertIn("파일에 1개, Prometheus에 0개", output)
