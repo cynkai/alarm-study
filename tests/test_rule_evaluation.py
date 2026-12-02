@@ -13,9 +13,10 @@ RECORD = "/etc/prometheus/rules/checkout.yml;inputs"
 OTHER = "/etc/prometheus/rules/other.yml;inputs"
 FAILURES = "prometheus_rule_evaluation_failures_total"
 INVENTORY = "prometheus_rule_group_rules"
+RELOAD = "prometheus_config_last_reload_success_timestamp_seconds"
 
 
-def observations(timestamps, counters):
+def observations(timestamps, counters, reloads=None):
     def row(metric, values, **labels):
         return {
             "metric": {"job": "prometheus", "instance": "localhost:9090", "__name__": metric, **labels},
@@ -24,19 +25,66 @@ def observations(timestamps, counters):
 
     ones = [1] * len(timestamps)
     rows = [row("up", ones)]
+    if reloads is not None:
+        rows.append(row(RELOAD, reloads))
     for group, counts in counters.items():
         rows.append(row(INVENTORY, ones, rule_group=group))
         rows.append(row(FAILURES, counts, rule_group=group))
     return rows
 
 
+def first_observed_gaps(rows, start, end):
+    return check.first_group_gaps(check.observed_rule_gaps(rows, start, end))
+
+
 class RuleEvaluationTests(unittest.TestCase):
+    def test_each_epoch_retains_its_latest_failure_bracket_for_later_lookbacks(self):
+        rows = observations([85, 100, 115, 130, 145, 160, 175], {RECORD: [1, 2, 3, 3, 3, 4, 4]},
+                            reloads=[40, 95, 95, 121, 139, 151, 167])
+        gaps = check.observed_rule_gaps(rows, 90, 170)
+        self.assertEqual([(g.reload_window, g.timestamp, g.until, g.reload_epochs) for g in gaps], [
+            ((90, 100), 85, 100, {40, 95}), ((100, 115), 100, 115, {95}),
+            ((115, 130), 100, 115, {95, 121}), ((130, 145), 100, 115, {121, 139}),
+            ((145, 160), 145, 160, {139, 151}), ((160, 170), 145, 160, {151, 167}),
+        ])
+
+    def test_new_configuration_effective_only_after_cutoff_cannot_affect_the_report(self):
+        rows = observations([85, 100, 115, 130], {RECORD: [0, 0, 0, 1]}, reloads=[40, 40, 40, 126])
+        gap, = check.observed_rule_gaps(rows, 90, 125)
+        self.assertEqual((gap.timestamp, gap.until), (115, 130))
+        self.assertEqual(gap.reload_epochs, {40})
+        self.assertEqual(gap.reload_window, (115, 125))
+
+    def test_bad_or_missing_reload_evidence_cannot_prove_independence(self):
+        for bad in (None, "NaN", "+Inf", -1, 0, 150):
+            with self.subTest(bad=bad):
+                rows = observations([85, 100, 115, 130], {RECORD: [0, 0, 1, 1]}, reloads=[40, 40, 40, 40])
+                values = next(row["values"] for row in rows if row["metric"]["__name__"] == RELOAD)
+                if bad is None:
+                    values.pop(2)
+                else:
+                    values[2][1] = str(bad)
+                gap, = first_observed_gaps(rows, 90, 125)
+                self.assertEqual(gap.reload_epochs, {40, None})
+
+    def test_disappeared_group_remains_uncertain_across_later_reloads(self):
+        rows = observations([85, 100, 115, 130], {RECORD: [0] * 4, OTHER: [0] * 4},
+                            reloads=[40, 40, 110, 123])
+        for row in rows:
+            if row["metric"].get("rule_group") == RECORD:
+                del row["values"][1:]
+        gaps = check.observed_rule_gaps(rows, 90, 125)
+        self.assertEqual({g.group for g in gaps}, {RECORD})
+        self.assertEqual([g.reload_epochs for g in gaps], [{40}, {40, 110}, {110, 123}])
+        self.assertEqual([g.reload_window for g in gaps], [(90, 100), (100, 115), (115, 125)])
+
     def test_recovered_group_is_identified_by_file_and_group(self):
         rows = observations([85, 100, 115, 130], {
             OTHER: [3, 3, 3, 3], RECORD: [2, 2, 4, 4],
         })
-        gap = check.rule_evaluation_gap(rows, 90, 128)
-        self.assertEqual((gap.reason, gap.group), ("rule_failure", RECORD))
+        self.assertEqual(first_observed_gaps(rows, 90, 128), [
+            check.ObservationGap(100, "rule_failure", RECORD, 115),
+        ])
 
     def test_only_deltas_in_scrape_intervals_overlapping_the_report_matter(self):
         times = [70, 85, 100, 115, 130, 145]
@@ -46,8 +94,8 @@ class RuleEvaluationTests(unittest.TestCase):
             ([2, 2, 2, 2, 3, 3], True),   # Last delta straddles end.
         ):
             with self.subTest(counts=counts):
-                gap = check.rule_evaluation_gap(observations(times, {RECORD: counts}), 90, 120)
-                self.assertEqual(gap is not None, withheld)
+                gaps = first_observed_gaps(observations(times, {RECORD: counts}), 90, 120)
+                self.assertEqual(bool(gaps), withheld)
 
     def test_missing_or_invalid_group_evidence_does_not_establish_zero_failures(self):
         times = [85, 100, 115, 130]
@@ -60,14 +108,19 @@ class RuleEvaluationTests(unittest.TestCase):
                     del values[2]
                 else:
                     values[2][1] = str(bad)
-                gap = check.rule_evaluation_gap(rows, 90, 125)
-                self.assertEqual((gap.reason, gap.group), ("rule_coverage", RECORD))
+                self.assertEqual(first_observed_gaps(rows, 90, 125), [
+                    check.ObservationGap(100, "rule_coverage", RECORD),
+                ])
         rows = observations(times, {RECORD: [0] * 4, OTHER: [0] * 4})
         missing_group = [row for row in rows if not (
             row["metric"]["__name__"] == FAILURES and row["metric"]["rule_group"] == RECORD
         )]
-        self.assertEqual(check.rule_evaluation_gap(missing_group, 90, 125).group, RECORD)
-        self.assertEqual(check.rule_evaluation_gap(observations(times, {}), 90, 125).reason, "rule_coverage")
+        self.assertEqual(first_observed_gaps(missing_group, 90, 125), [
+            check.ObservationGap(90, "rule_coverage", RECORD),
+        ])
+        self.assertEqual(first_observed_gaps(observations(times, {}), 90, 125), [
+            check.ObservationGap(90, "rule_coverage"),
+        ])
 
     def test_waits_for_a_self_scrape_to_close_the_frozen_window(self):
         before = observations([85, 100, 115], {RECORD: [0, 0, 0]})
@@ -77,81 +130,285 @@ class RuleEvaluationTests(unittest.TestCase):
             patch.object(check.time, "sleep", side_effect=lambda _: setattr(clock, "return_value", 145)) as sleep,
             patch.object(check, "api", side_effect=[{"result": before}, {"result": after}]),
         ):
-            self.assertIsNone(check.first_rule_evaluation_gap(90, 120))
+            self.assertEqual(check.rule_evaluation_gaps(90, 120), [])
         sleep.assert_called_once()
         with (
             patch.object(check.time, "time", return_value=150),
             patch.object(check.time, "sleep") as sleep,
             patch.object(check, "api", return_value={"result": before}),
         ):
-            self.assertEqual(check.first_rule_evaluation_gap(90, 120).reason, "rule_boundary")
+            self.assertEqual(check.rule_evaluation_gaps(90, 120), [check.ObservationGap(120, "rule_boundary")])
         sleep.assert_not_called()
 
     def test_failed_post_run_scrape_can_be_followed_by_a_valid_closing_sample(self):
         for last in (3, 4):
             rows = observations([85, 100, 115, 145], {RECORD: [3, 3, 3, last]})
             rows[0]["values"].insert(3, [130, "0"])
-            gap = check.rule_evaluation_gap(rows, 90, 120)
-            self.assertEqual(gap.reason if gap else None, "rule_failure" if last == 4 else None)
+            gaps = first_observed_gaps(rows, 90, 120)
+            self.assertEqual(gaps, [check.ObservationGap(115, "rule_failure", RECORD, 145)] if last == 4 else [])
 
     def test_new_group_with_zero_failures_and_removed_group(self):
         rows = observations([85, 100, 115, 130], {RECORD: [0]*4, OTHER: [0]*4})
         for row in rows:
             if row["metric"].get("rule_group") == OTHER:
                 row["values"].pop(0)
-        self.assertIsNone(check.rule_evaluation_gap(rows, 90, 120))
+        self.assertEqual(first_observed_gaps(rows, 90, 120), [])
         for row in rows:
             if row["metric"].get("rule_group") == OTHER:
                 row["values"].pop()
-        gap = check.rule_evaluation_gap(rows, 90, 120)
-        self.assertEqual((gap.reason, gap.group), ("rule_coverage", OTHER))
+        self.assertEqual(first_observed_gaps(rows, 90, 120), [
+            check.ObservationGap(115, "rule_coverage", OTHER),
+        ])
 
-    def test_failed_input_group_withholds_cli_results_during_run_and_after_recovery(self):
+    def test_waits_for_closing_sample_even_after_another_group_failed(self):
+        before = observations([85, 100, 115], {RECORD: [0, 1, 4], OTHER: [0, 0, 0]})
+        after = observations([85, 100, 115, 130], {RECORD: [0, 1, 4, 6], OTHER: [0, 0, 0, 1]})
+        with (
+            patch.object(check.time, "time", return_value=120) as clock,
+            patch.object(check.time, "sleep", side_effect=lambda _: setattr(clock, "return_value", 132)) as sleep,
+            patch.object(check, "api", side_effect=[{"result": before}, {"result": after}]),
+        ):
+            gaps = check.rule_evaluation_gaps(90, 120)
+        sleep.assert_called_once()
+        self.assertEqual(check.first_group_gaps(gaps), [
+            check.ObservationGap(85, "rule_failure", RECORD, 100),
+            check.ObservationGap(115, "rule_failure", OTHER, 130),
+        ])
+
+    def test_a_missing_group_and_later_failures_are_all_retained(self):
+        times = [85, 100, 115, 130]
+        alerts = "/etc/prometheus/rules/alerts.yml;alerts"
+        rows = observations(times, {RECORD: [0] * 4, OTHER: [0, 0, 1, 1], alerts: [0, 0, 0, 1]})
+        for row in rows:
+            if row["metric"].get("rule_group") == RECORD:
+                row["values"].pop(1)
+        self.assertEqual(first_observed_gaps(rows, 90, 125), [
+            check.ObservationGap(90, "rule_coverage", RECORD),
+            check.ObservationGap(100, "rule_failure", OTHER, 115),
+            check.ObservationGap(115, "rule_failure", alerts, 130),
+        ])
+
+    def test_global_coverage_loss_after_known_failure_is_not_hidden(self):
+        rows = observations([85, 100, 115, 155], {RECORD: [0, 2, 3, 3]})
+        self.assertEqual(first_observed_gaps(rows, 90, 140), [
+            check.ObservationGap(85, "rule_failure", RECORD, 100),
+            check.ObservationGap(115, "rule_coverage"),
+        ])
+
+    def test_multiple_targets_contribute_distinct_groups_and_deduplicate_common_failures(self):
+        first = observations([85, 100, 115, 130], {RECORD: [0, 0, 1, 1], OTHER: [0] * 4})
+        second = observations([88, 103, 118, 133], {RECORD: [0, 0, 1, 1], OTHER: [1, 2, 3, 4]})
+        for row in second:
+            row["metric"]["instance"] = "other"
+        self.assertEqual(first_observed_gaps(first + second, 90, 125), [
+            check.ObservationGap(88, "rule_failure", OTHER, 103),
+            check.ObservationGap(100, "rule_failure", RECORD, 115),
+        ])
+
+
+ALERT_GROUP = "/etc/prometheus/rules/alerts.yml;alerts"
+
+
+def checkout_rule(source, *dependencies):
+    return {
+        "name": "CheckoutFailure", "file": "alerts.yml", "group": "alerts", "duration": 10,
+        "labels": {"source": source, "service": "checkout"},
+        "evaluation_groups": [ALERT_GROUP, *dependencies],
+    }
+
+
+def alert_samples(name, state, ticks, **labels):
+    return {"metric": {"alertname": name, "alertstate": state, **labels}, "values": [[t, "1"] for t in ticks]}
+
+
+class ScopedResultTests(unittest.TestCase):
+    def result(self, rules, failures, series=None, *, now=1200, as_json=True, reloads=(), journal=()):
         events = [
             {"event": "armed", "run_id": "chosen", "start": 1000, "end": 1060},
             {"event": "on", "run_id": "chosen", "ts": 1000},
-            {"event": "rule_snapshot", "run_id": "chosen", "ts": 1001, "rules": [
-                {"name": "CheckoutFailure", "file": "alerts.yml", "group": "alerts", "labels": {}, "duration": 0},
-            ]},
         ]
+        if rules is not None:
+            events.append({"event": "rule_snapshot", "run_id": "chosen", "ts": 1001, "reload_ts": 200, "rules": rules})
+        for epoch, definitions in journal:
+            events.append({"event": "rule_dependencies", "run_id": "chosen", "ts": epoch + 0.5,
+                           "reload_ts": epoch, "rules": definitions})
+
+        def api(path, params):
+            if path == "/api/v1/query_range":
+                self.assertIsNotNone(series, "A fully withheld run must stop before querying ALERTS")
+                self.assertEqual(params, {"query": "ALERTS", "start": 400, "end": min(now, 1060), "step": 5})
+                return {"result": series}
+            self.assertEqual(path, "/api/v1/query")
+            self.assertIn(FAILURES, params["query"])
+            self.assertIn(INVENTORY, params["query"])
+            self.assertIn(RELOAD, params["query"])
+            times = range(385, int(params["time"]) + 1, 15)
+            counters = {}
+            if failures is not None:
+                for group in (RECORD, OTHER, ALERT_GROUP):
+                    steps = failures.get(group, ())
+                    if isinstance(steps, int):
+                        steps = (steps,)
+                    counters[group] = [3 + sum(step <= ts for step in steps) for ts in times]
+            active_epochs = [max(epoch for epoch in (200, *reloads) if epoch <= ts) for ts in times]
+            return {"result": observations(times, counters, reloads=active_epochs)}
+
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory, "fault.log")
             log.write_text("\n".join(map(json.dumps, events)))
-            for now, failure_at, as_json in (
-                (1030, 1015, False), (1200, 1015, True), (1200, 1080, True),
+            with (
+                patch.object(check, "LOG", log),
+                patch.object(check.time, "time", return_value=now),
+                patch.object(check, "first_prometheus_gap", return_value=None),
+                patch.object(check, "first_workload_gap", return_value=None),
+                patch.object(check, "api", side_effect=api),
+                redirect_stdout(io.StringIO()) as output,
+                redirect_stderr(io.StringIO()) as errors,
             ):
-                with self.subTest(now=now, failure_at=failure_at, as_json=as_json):
-                    def api(path, params):
-                        if path == "/api/v1/query_range" and params["query"] == "ALERTS":
-                            return {"result": []}
-                        self.assertEqual(path, "/api/v1/query")
-                        self.assertIn(FAILURES, params["query"])
-                        self.assertIn(INVENTORY, params["query"])
-                        times = list(range(385, int(params["time"]) + 1, 15))
-                        return {"result": observations(times, {
-                            RECORD: [3 + int(ts >= failure_at) for ts in times],
-                            "alerts.yml;alerts": [0] * len(times),
-                        })}
+                code = check.result(run_id="chosen", as_json=as_json)
+        return code, output.getvalue(), errors.getvalue()
 
-                    with (
-                        patch.object(check, "LOG", log),
-                        patch.object(check.time, "time", return_value=now),
-                        patch.object(check, "first_prometheus_gap", return_value=None),
-                        patch.object(check, "first_workload_gap", return_value=None),
-                        patch.object(check, "api", side_effect=api) as queries,
-                        redirect_stdout(io.StringIO()) as output,
-                        redirect_stderr(io.StringIO()) as errors,
-                    ):
-                        code = check.result(run_id="chosen", as_json=as_json)
-                    if failure_at < 1060:
-                        self.assertEqual(code, 1)
-                        self.assertIn(RECORD, errors.getvalue() if as_json else output.getvalue())
-                        self.assertNotIn("장애 중 울림 없음", output.getvalue())
-                        if as_json:
-                            self.assertEqual(output.getvalue(), "")
-                        self.assertFalse(any(c.args[0] == "/api/v1/query_range" for c in queries.call_args_list))
-                    else:
-                        self.assertEqual(code, 0)
-                        report = json.loads(output.getvalue())
-                        self.assertEqual(report["run_id"], "chosen")
-                        self.assertEqual(report["alerts"][0]["new_firing_count"], 0)
+    def test_same_name_partial_result_keeps_independent_firing_and_pending(self):
+        direct = checkout_rule("http")
+        recorded = checkout_rule("recording", RECORD, OTHER)
+        rules = [direct, recorded]
+        series = [
+            alert_samples("CheckoutFailure", "pending", [1000, 1005], **direct["labels"]),
+            alert_samples("CheckoutFailure", "firing", [1010, 1015, 1020, 1035], **direct["labels"]),
+            alert_samples("CheckoutFailure", "firing", [1040], **recorded["labels"]),
+        ]
+        failures = {RECORD: 1015, OTHER: 1030}
+        for now, expected_status in ((1045, "in_progress"), (1200, "complete")):
+            with self.subTest(now=now):
+                code, output, _ = self.result(rules, failures, series, now=now)
+                self.assertEqual(code, 1)
+                report = json.loads(output)
+                self.assertEqual((report["schema_version"], report["evaluation_status"], report["status"]),
+                                 (2, "partial", expected_status))
+                self.assertEqual(report["run_id"], "chosen")
+                self.assertEqual(len(report["alerts"]), 2)
+                by_source = {row["labels"]["source"]: row for row in report["alerts"]}
+                healthy = by_source["http"]
+                self.assertEqual(healthy["labels"], direct["labels"])
+                self.assertEqual((healthy["new_firing_count"], healthy["first_new_firing_ts"],
+                                  healthy["firing_seconds"]), (2, 1010, 20))
+                self.assertEqual((healthy["new_pending_count"], healthy["longest_new_pending_seconds"]), (1, 10))
+                self.assertEqual(by_source["recording"], {
+                    "name": "CheckoutFailure", "configured_for_seconds": 10, "evaluation_status": "withheld",
+                    "labels": recorded["labels"], "rule_file": "alerts.yml", "rule_group": "alerts",
+                    "evaluation_gaps": [
+                        {"reason": "rule_failure", "group": RECORD, "timestamp": 1000, "until": 1015},
+                        {"reason": "rule_failure", "group": OTHER, "timestamp": 1015, "until": 1030},
+                    ],
+                })
+        code, text, _ = self.result(rules, failures, series, as_json=False)
+        self.assertEqual(code, 1)
+        self.assertIn("새 울림 2회", text)
+        self.assertIn("울린 시간 0분 20초", text)
+        self.assertIn("판정 보류", text)
+        self.assertIn(RECORD, text)
+        self.assertNotIn("장애 중 울림 없음", text)
+
+    def test_failure_in_unused_recording_group_preserves_full_output(self):
+        direct = checkout_rule("http")
+        series = [alert_samples("CheckoutFailure", "firing", [1010], **direct["labels"])]
+        for as_json in (True, False):
+            with self.subTest(as_json=as_json):
+                healthy = self.result([direct], {}, series, as_json=as_json)
+                unused = self.result([direct], {RECORD: 1015}, series, as_json=as_json)
+                self.assertEqual(healthy, unused)
+                self.assertEqual(unused[0], 0)
+                if as_json:
+                    self.assertEqual(json.loads(unused[1])["schema_version"], 1)
+
+    def test_rewired_and_restored_alert_uses_every_graph_in_the_failure_bracket(self):
+        control = checkout_rule("http")
+        original = [checkout_rule("orders"), control]
+        rewired = [checkout_rule("orders", RECORD), control]
+        series = [alert_samples("CheckoutFailure", "firing", [1010, 1015], **control["labels"])]
+        failures = {RECORD: 1015}  # Both config changes fit between the 1000 and 1015 self-scrapes.
+        code, output, _ = self.result(original, failures, series, reloads=(1003, 1008),
+                                      journal=[(1003, rewired), (1008, original)])
+        self.assertEqual(code, 1)
+        report = json.loads(output)
+        self.assertEqual(report["evaluation_status"], "partial")
+        rows = {r["labels"]["source"]: r for r in report["alerts"]}
+        self.assertEqual(rows["orders"]["evaluation_status"], "withheld")
+        self.assertNotIn("new_firing_count", rows["orders"])
+        self.assertEqual((rows["http"]["new_firing_count"], rows["http"]["firing_seconds"]), (1, 10))
+
+        code, output, errors = self.result(original, failures, reloads=(1003, 1008), journal=[(1003, rewired)])
+        self.assertEqual((code, output), (1, ""))  # The 1008 gauge has no matching saved graph.
+        self.assertIn(RECORD, errors)
+
+        # A later range selector can still read the missing samples. A post-run edit cannot.
+        code, text, _ = self.result(original, failures, series, reloads=(1024,), journal=[(1024, rewired)])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(text)["evaluation_status"], "partial")
+        result = self.result(original, failures, series, reloads=(1067,), journal=[(1067, rewired)])
+        self.assertEqual(result, self.result(original, {}, series))
+
+    def test_historical_only_and_missing_dependency_rows_are_withheld_individually(self):
+        unknown = checkout_rule("legacy")
+        del unknown["evaluation_groups"]
+        direct = checkout_rule("http")
+        series = [
+            alert_samples("DeletedAlert", "firing", [1010, 1015], service="jobs"),
+            alert_samples("CheckoutFailure", "firing", [1010], **direct["labels"]),
+        ]
+        code, output, _ = self.result([unknown, direct], {RECORD: 1015}, series)
+        self.assertEqual(code, 1)
+        rows = json.loads(output)["alerts"]
+        self.assertEqual(len(rows), 3)
+        historical = next(r for r in rows if r["name"] == "DeletedAlert")
+        self.assertEqual(historical["observed_labels"], {"service": "jobs"})
+        legacy = next(r for r in rows if r.get("labels") == unknown["labels"])
+        for withheld in (historical, legacy):
+            self.assertEqual(withheld["evaluation_status"], "withheld")
+            self.assertNotIn("new_firing_count", withheld)
+            self.assertNotIn("firing_seconds", withheld)
+        self.assertEqual(next(r for r in rows if r.get("labels") == direct["labels"])["firing_seconds"], 5)
+
+    def test_first_relevant_failure_is_selected_for_each_alert(self):
+        control = checkout_rule("http")
+        initial = [checkout_rule("always", RECORD), checkout_rule("switched"), control]
+        updated = [initial[0], checkout_rule("switched", RECORD), control]
+        _, text, _ = self.result(initial, {RECORD: (1015, 1030, 1045)}, [],
+                                 reloads=(1034,), journal=[(1034, updated)])
+        by_source = {r["labels"]["source"]: r for r in json.loads(text)["alerts"]}
+        for source, bounds in (("always", (1000, 1015)), ("switched", (1030, 1045))):
+            gap, = by_source[source]["evaluation_gaps"]
+            self.assertEqual((gap["timestamp"], gap["until"]), bounds)
+        self.assertEqual(by_source["http"]["new_firing_count"], 0)
+
+    def test_ambiguity_between_withheld_rules_does_not_hide_unrelated_firing(self):
+        first = checkout_rule("record", RECORD)
+        second = {**first, "labels": {"team": "payments"}}
+        direct = {**checkout_rule("raw"), "name": "Direct"}
+        samples = [
+            alert_samples("CheckoutFailure", "pending", [1010], **first["labels"], team="payments"),
+            alert_samples("Direct", "firing", [1010, 1015], **direct["labels"]),
+        ]
+        code, output, _ = self.result([first, second, direct], {RECORD: 1015}, samples)
+        self.assertEqual(code, 1)
+        rows = json.loads(output)["alerts"]
+        self.assertEqual([r.get("evaluation_status") for r in rows], ["withheld", "withheld", None])
+        self.assertEqual(rows[-1]["firing_seconds"], 10)
+
+    def test_unavailable_dependencies_and_global_gap_withhold_the_whole_result(self):
+        old = checkout_rule("legacy")
+        del old["evaluation_groups"]
+        for rules, failures in ((None, {RECORD: 1015}), ([old], {RECORD: 1015}),
+                                ([checkout_rule("http")], None)):
+            for now, as_json in ((1030, False), (1200, True)):
+                with self.subTest(rules=rules, failures=failures, now=now):
+                    code, output, errors = self.result(rules, failures, now=now, as_json=as_json)
+                    self.assertEqual(code, 1)
+                    self.assertIn("판정할 수 없음", errors if as_json else output)
+                    if failures:
+                        self.assertIn(RECORD, errors if as_json else output)
+                    if as_json:
+                        self.assertEqual(output, "")
+        code, output, _ = self.result([old], {RECORD: 1080}, [])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["alerts"][0]["new_firing_count"], 0)

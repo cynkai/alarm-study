@@ -8,7 +8,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -187,6 +187,9 @@ class ObservationGap:
     ] = "coverage"
     group: str | None = None
     until: float | None = None
+    # Attribution evidence is separate from the first gap shown to the user.
+    reload_epochs: frozenset[float | None] = field(default=frozenset(), compare=False)
+    reload_window: tuple[float, float] | None = field(default=None, compare=False)
 
 
 def raw_observations(job: str, metrics: str, start: float, query_end: float):
@@ -396,54 +399,77 @@ def first_workload_gap(start: float, end: float) -> ObservationGap | None:
 
 RULE_GROUP_SIZE = "prometheus_rule_group_rules"
 RULE_FAILURES = "prometheus_rule_evaluation_failures_total"
+RULE_RELOAD = "prometheus_config_last_reload_success_timestamp_seconds"
 
 
 @dataclass
 class RuleScrape:
     up: float | None = None
+    reload_ts: float | None = None
     sizes: dict[str, float] = field(default_factory=dict)
     failures: dict[str, float] = field(default_factory=dict)
 
 
-def target_rule_gap(scrapes: dict[float, RuleScrape], start: float, end: float) -> ObservationGap | None:
+def target_rule_gaps(scrapes: dict[float, RuleScrape], start: float, end: float):
     leading = max((ts for ts in scrapes if ts <= start), default=None)
     freshness = 2 * SCRAPE_INTERVAL
     if leading is None or start - leading > freshness:
-        return ObservationGap(start, "rule_coverage")
+        yield ObservationGap(start, "rule_coverage")
+        return
 
     previous_ts = leading
-    previous = {}
+    previous = scrapes[leading]
+    known_groups = set()
+    last_issue = {}
     for ts in sorted(t for t in scrapes if t >= leading):
         sample = scrapes[ts]
         if ts >= end and sample.up == 0:
             continue  # A later successful scrape may still close the window.
-        if ts - previous_ts > freshness or sample.up != 1:
-            return ObservationGap(max(start, previous_ts), "rule_coverage")
-        # Membership is observed on the same self-scrape, including separate recording-only groups.
-        missing = (sample.sizes.keys() ^ sample.failures.keys()) | (previous.keys() - sample.sizes.keys())
-        if missing or not sample.sizes:
-            return ObservationGap(max(start, previous_ts), "rule_coverage", min(missing, default=None))
-        for group, value in sorted(sample.failures.items()):
-            size = sample.sizes[group]
-            if not math.isfinite(size) or size < 0 or not math.isfinite(value) or value < previous.get(group, 0):
-                return ObservationGap(max(start, previous_ts), "rule_coverage", group)
-            if ts != leading and value > previous.get(group, 0):
+        if ts - previous_ts > freshness or sample.up != 1 or not (sample.sizes or sample.failures):
+            yield ObservationGap(max(start, previous_ts), "rule_coverage")
+            return
+        # A missing group counter invalidates that group's evidence. Other groups still have to close the window.
+        epochs = {previous.reload_ts}
+        if sample.reload_ts is None or sample.reload_ts < end:
+            epochs.add(sample.reload_ts)
+        epochs = frozenset(epochs)
+        window = max(start, previous_ts), max(start, min(ts, end))
+        current_groups = sample.sizes.keys() | sample.failures.keys()
+        for group in current_groups | known_groups:
+            size = sample.sizes.get(group, math.nan)
+            value = sample.failures.get(group, math.nan)
+            prior = previous.failures.get(group, math.nan) if group in known_groups else 0
+            if not all(math.isfinite(v) and v >= 0 for v in (size, value, prior)) or value < prior:
+                last_issue[group] = ObservationGap(max(start, previous_ts), "rule_coverage", group)
+            elif ts != leading and value > prior:
                 # Counters timestamp the scrapes, not the failed evaluation itself.
-                return ObservationGap(previous_ts, "rule_failure", group, ts)
+                last_issue[group] = ObservationGap(previous_ts, "rule_failure", group, ts)
+        # A later range or offset selector can still read the earlier missing samples.
+        for issue in last_issue.values():
+            yield replace(issue, reload_epochs=epochs, reload_window=window)
         if ts >= end:
-            return None
-        previous_ts, previous = ts, sample.failures
+            return
+        known_groups.update(current_groups)
+        previous_ts, previous = ts, sample
     if end - previous_ts > freshness:
-        return ObservationGap(previous_ts, "rule_coverage")
-    return ObservationGap(end, "rule_boundary")
+        yield ObservationGap(previous_ts, "rule_coverage")
+    else:
+        yield ObservationGap(end, "rule_boundary")
 
 
-def rule_evaluation_gap(rows, start: float, end: float) -> ObservationGap | None:
+def first_group_gaps(gaps):
+    first = {}
+    for gap in gaps:
+        first.setdefault(gap.group, gap)
+    return list(first.values())
+
+
+def observed_rule_gaps(rows, start: float, end: float) -> list[ObservationGap]:
     targets = {}
     for row in rows:
         labels = row["metric"]
         name = labels["__name__"]
-        if labels.get("job") != "prometheus" or name not in {"up", RULE_GROUP_SIZE, RULE_FAILURES}:
+        if labels.get("job") != "prometheus" or name not in {"up", RULE_GROUP_SIZE, RULE_FAILURES, RULE_RELOAD}:
             continue
         target = frozenset((k, v) for k, v in labels.items() if k not in {"__name__", "rule_group"})
         scrapes = targets.setdefault(target, defaultdict(RuleScrape))
@@ -451,25 +477,29 @@ def rule_evaluation_gap(rows, start: float, end: float) -> ObservationGap | None
             sample = scrapes[float(ts)]
             if name == "up":
                 sample.up = float(value)
+            elif name == RULE_RELOAD:
+                epoch = float(value)
+                if math.isfinite(epoch) and 0 < epoch <= float(ts):
+                    sample.reload_ts = epoch
             elif group := labels.get("rule_group"):
                 values = sample.sizes if name == RULE_GROUP_SIZE else sample.failures
                 values[group] = float(value)
     observed = [scrapes for scrapes in targets.values() if scrapes and min(scrapes) < end]
     if not observed:
-        return ObservationGap(start, "rule_coverage")
-    gaps = (target_rule_gap(scrapes, start, end) for scrapes in observed)
-    return min((gap for gap in gaps if gap), key=lambda gap: gap.timestamp, default=None)
+        return [ObservationGap(start, "rule_coverage")]
+    gaps = (gap for scrapes in observed for gap in target_rule_gaps(scrapes, start, end))
+    return sorted(gaps, key=lambda g: (g.reload_window or (g.timestamp, g.timestamp), g.timestamp, g.group or ""))
 
 
-def first_rule_evaluation_gap(start: float, end: float) -> ObservationGap | None:
+def rule_evaluation_gaps(start: float, end: float) -> list[ObservationGap]:
     deadline = end + 2 * SCRAPE_INTERVAL
     while True:
         now = time.time()
         query_end = math.floor(min(now, deadline) * 1000) / 1000
-        rows = raw_observations("prometheus", f"up|{RULE_GROUP_SIZE}|{RULE_FAILURES}", start, query_end)
-        gap = rule_evaluation_gap(rows, start, end)
-        if gap is None or gap.reason != "rule_boundary" or now >= deadline:
-            return gap
+        rows = raw_observations("prometheus", f"up|{RULE_GROUP_SIZE}|{RULE_FAILURES}|{RULE_RELOAD}", start, query_end)
+        gaps = observed_rule_gaps(rows, start, end)
+        if now >= deadline or not any(gap.reason == "rule_boundary" for gap in gaps):
+            return gaps
         last = max(float(ts) for row in rows if row["metric"]["__name__"] == "up" for ts, _ in row["values"])
         time.sleep(min(max(1.0, last + SCRAPE_INTERVAL + 0.5 - now), deadline - now))
 
@@ -481,6 +511,7 @@ class RuleObservations:
     duration: float | None = None
     file: str | None = None
     group: str | None = None
+    gaps: tuple[ObservationGap, ...] = ()
     times: dict[str, set[float]] = field(default_factory=dict)
 
     def matches(self, observed: dict[str, str]) -> bool:
@@ -495,11 +526,46 @@ class RuleAttributionError(ValueError):
     pass
 
 
-def summarize_rules(snapshot, series, fault_on, observed_end):
+def alert_identity(rule):
+    return rule["file"], rule["group"], rule["name"], tuple(sorted(rule["labels"].items()))
+
+
+def alert_evaluation_gaps(snapshot, epochs, gaps):
+    """Use only dependency graphs that can describe the failed evaluations."""
+    if not gaps:
+        return {}
+    affected = defaultdict(dict)
+    for gap in gaps:
+        relevant = set(gap.reload_epochs)
+        # A configuration may have been journaled and replaced between two self-scrapes.
+        if gap.reload_window:
+            lower, upper = gap.reload_window
+            relevant.update(epoch for epoch in epochs if lower < epoch < upper)
+        for rule in snapshot:
+            identity = alert_identity(rule)
+            for epoch in relevant or {None}:
+                groups = epochs.get(epoch, {}).get(identity)
+                if not groups or gap.group in groups:
+                    affected[identity].setdefault(gap.group, gap)
+                    break
+    return {key: tuple(groups.values()) for key, groups in affected.items()}
+
+
+def gap_message(gap):
+    group = f" ({gap.group})" if gap.group else ""
+    if gap.reason == "rule_failure":
+        return f"룰 그룹{group}의 평가 실패 횟수가 {kst(gap.timestamp)} ~ {kst(gap.until)} 두 수집 시각 사이에 증가했습니다."
+    if gap.reason == "rule_boundary":
+        return f"집계 종료 시각 {kst(gap.timestamp)}을 확인할 Prometheus 룰 그룹 수집 기록이 없습니다."
+    return f"{kst(gap.timestamp)}에 룰 그룹{group}의 평가 실패 카운터가 연속해서 수집됐는지 확인할 수 없습니다."
+
+
+def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gaps=()):
+    affected = affected or {}
     by_name = {}
     for definition in snapshot:
         rule = RuleObservations(definition["name"], definition["labels"], definition["duration"],
-                                definition["file"], definition["group"])
+                                definition["file"], definition["group"], affected.get(alert_identity(definition), ()))
         by_name.setdefault(rule.name, []).append(rule)
 
     historical = {}
@@ -513,6 +579,8 @@ def summarize_rules(snapshot, series, fault_on, observed_end):
         if name in by_name:
             candidates = [rule for rule in by_name[name] if rule.matches(labels)]
             if len(candidates) != 1:
+                if all(rule.gaps for rule in candidates or by_name[name]):
+                    continue
                 detail = "활성화 시점의 룰과 일치하지 않음" if not candidates else "활성화 시점의 여러 룰과 일치함"
                 raise RuleAttributionError(
                     f"{name}: {detail}. 관측 라벨 {json.dumps(labels, ensure_ascii=False, sort_keys=True)}. "
@@ -523,7 +591,7 @@ def summarize_rules(snapshot, series, fault_on, observed_end):
             # Without a recorded definition, expression labels cannot be distinguished from rule labels.
             key = (name, tuple(sorted(labels.items())))
             if key not in historical:
-                historical[key] = RuleObservations(name, labels)
+                historical[key] = RuleObservations(name, labels, gaps=gaps)
             owner = historical[key]
         owner.times.setdefault(metric["alertstate"], set()).update(ticks)
 
@@ -533,7 +601,15 @@ def summarize_rules(snapshot, series, fault_on, observed_end):
         r.name, r.file or "", r.group or "", sorted(r.labels.items()), r.duration or 0
     ))
     for rule in rows:
-        report = alert_summary(rule, fault_on, observed_end)
+        issues = rule.gaps
+        if issues:
+            report = {
+                "name": rule.name, "configured_for_seconds": rule.duration, "evaluation_status": "withheld",
+                "evaluation_gaps": [{"reason": g.reason, "group": g.group, "timestamp": g.timestamp,
+                                     "until": g.until} for g in issues],
+            }
+        else:
+            report = alert_summary(rule, fault_on, observed_end)
         if rule.file is None:
             if rule.labels:
                 report["observed_labels"] = rule.labels
@@ -573,11 +649,16 @@ def print_alert(alert, fault_on, total):
     if "labels" in alert:
         labels = json.dumps(alert["labels"], ensure_ascii=False, sort_keys=True)
         title += f" {labels} ({alert['rule_file']} / {alert['rule_group']})"
-        if not alert["new_pending_count"] and alert["configured_for_seconds"] is not None:
+        if not alert.get("new_pending_count") and alert["configured_for_seconds"] is not None:
             title += f" · 설정 for {fmt(alert['configured_for_seconds'])}"
     elif "observed_labels" in alert:
         title += " · 관측 라벨 " + json.dumps(alert["observed_labels"], ensure_ascii=False, sort_keys=True)
     print(f"\n   {title}")
+    if alert.get("evaluation_status") == "withheld":
+        print("      판정 보류 · Pending과 울림 횟수·시간을 확인할 수 없음.")
+        for gap in alert["evaluation_gaps"]:
+            print("      " + gap_message(ObservationGap(**gap)))
+        return
     first_before = alert["baseline_first_firing_ts"]
     if first_before is not None:
         print(f"      장애 전에도 울림 관측 ({kst(first_before)})")
@@ -654,14 +735,25 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
     ended = [e["ts"] for e in recent if e["event"] in {"off", "stopped", "replaced"} and e["ts"] >= fault_on]
     fault_end = min(armed["end"], *ended) if ended else armed["end"]
     snapshot = None
+    epochs = {}
     if selected_id:
         # Journal order resolves captures and lifecycle transitions within the same millisecond.
         for event in transitions:
             if event["event"] in {"off", "stopped", "replaced"}:
                 break
-            if event["event"] == "rule_snapshot" and event["ts"] < armed["end"]:
+            if event["event"] not in {"rule_snapshot", "rule_dependencies"} or event["ts"] >= armed["end"]:
+                continue
+            if event["event"] == "rule_snapshot" and snapshot is None:
                 snapshot = event["rules"]
-                break
+            elif event["event"] != "rule_dependencies" or snapshot is None:
+                continue
+            epoch = event.get("reload_ts")
+            if epoch is not None and epoch not in epochs:
+                graph = {}
+                for rule in event["rules"]:
+                    key = alert_identity(rule)
+                    graph[key] = None if key in graph else rule.get("evaluation_groups")
+                epochs[epoch] = graph
     observed_end = min(now, fault_end)
     total = observed_end - fault_on
     if total <= 0:
@@ -696,18 +788,13 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
-    rule_gap = first_rule_evaluation_gap(baseline_start, observed_end)
-    if rule_gap is not None:
-        group = f" ({rule_gap.group})" if rule_gap.group else ""
-        if rule_gap.until is not None:
-            print(f"경고: 룰 그룹{group}의 평가 실패 횟수가 {kst(rule_gap.timestamp)} ~ {kst(rule_gap.until)} "
-                  "두 수집 시각 사이에 증가했습니다.", file=error_output)
-        elif rule_gap.reason == "rule_boundary":
-            print(f"경고: 집계 종료 시각 {kst(observed_end)}을 확인할 Prometheus 룰 그룹 수집 기록이 없습니다.",
-                  file=error_output)
-        else:
-            print(f"경고: {kst(rule_gap.timestamp)}에 룰 그룹{group}의 평가 실패 카운터가 연속해서 수집됐는지 확인할 수 없습니다.",
-                  file=error_output)
+    rule_gaps = rule_evaluation_gaps(baseline_start, observed_end)
+    first_gaps = first_group_gaps(rule_gaps)
+    global_gaps = [gap for gap in first_gaps if gap.group is None]
+    affected = alert_evaluation_gaps(snapshot or [], epochs, rule_gaps)
+    if global_gaps or (rule_gaps and all(alert_identity(rule) in affected for rule in (snapshot or []))):
+        for gap in global_gaps or first_gaps:
+            print(f"경고: {gap_message(gap)}", file=error_output)
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
@@ -718,13 +805,15 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         "step": STEP,
     })["result"]
     try:
-        alerts = summarize_rules(snapshot or [], series, fault_on, observed_end)
+        alerts = summarize_rules(snapshot or [], series, fault_on, observed_end, affected, tuple(first_gaps))
     except RuleAttributionError as error:
         print(f"경고: {error}", file=error_output)
         return 1
+    partial = any(alert.get("evaluation_status") == "withheld" for alert in alerts)
     if as_json:
         print(json.dumps({
-            "schema_version": 1,
+            "schema_version": 2 if partial else 1,
+            **({"evaluation_status": "partial"} if partial else {}),
             **({"run_id": selected_id} if selected_id is not None else {}),
             "status": "in_progress" if in_progress else "complete",
             "rule_snapshot_status": "unavailable" if snapshot is None else "captured",
@@ -742,7 +831,7 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         for alert in alerts:
             print_alert(alert, fault_on, total)
         print(f"\n시간은 {STEP}초 간격으로 조회한 근사값이며, 룰 평가 간격의 영향을 받음.")
-    return 0
+    return int(partial)
 
 
 def main():
