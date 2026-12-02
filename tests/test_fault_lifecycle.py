@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -95,8 +96,12 @@ class PaymentsLifecycleTests(LifecycleFixture):
         self.enterContext(patch.object(payments, "STATE", str(self.state)))
         self.enterContext(patch.object(payments, "LOG", str(self.log)))
         self.enterContext(patch.object(payments, "_observation", None))
+        self.enterContext(patch.object(payments, "_watched_run", None))
         self.threads = self.enterContext(patch.object(payments, "Thread"))
+        self.watch = payments.watch_rule_dependencies
+        self.watch_mock = self.enterContext(patch.object(payments, "watch_rule_dependencies"))
         self.rules = {"status": "success", "data": {"groups": []}}
+        self.parsed = {}
         self.metrics = (b"prometheus_config_last_reload_success_timestamp_seconds 900\n"
                         b"prometheus_config_last_reload_successful 1\n")
         self.rules_api = self.enterContext(patch("urllib.request.urlopen", side_effect=self.prometheus_response))
@@ -104,6 +109,10 @@ class PaymentsLifecycleTests(LifecycleFixture):
     def prometheus_response(self, url, timeout):
         if url == payments.PROM + "/metrics":
             return io.BytesIO(self.metrics)
+        if urllib.parse.urlsplit(url).path == "/api/v1/parse_query":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["query"][0]
+            return io.BytesIO(json.dumps({"status": "success", "data": self.parsed[query]}).encode())
+        self.assertEqual(url, payments.PROM + "/api/v1/rules?exclude_alerts=true")
         return io.BytesIO(json.dumps(self.rules).encode())
 
     def run_worker(self):
@@ -115,11 +124,12 @@ class PaymentsLifecycleTests(LifecycleFixture):
         self.assertEqual(payments.active_parts(), [])
         self.rules_api.assert_not_called()
         group = {"file": "/etc/prometheus/rules/shop.yml", "name": "shop", "rules": [
-            {"type": "alerting", "name": "Checkout", "duration": hold, "labels": {"variant": label},
+            {"type": "alerting", "name": "Checkout", "query": "up", "duration": hold, "labels": {"variant": label},
              "alerts": [{"state": "pending"}]}
             for label, hold in (("fast", 20), ("slow", 180))
         ]}
         self.rules["data"]["groups"].append(group)
+        self.parsed["up"] = {"type": "vectorSelector", "matchers": [{"name": "__name__", "type": "=", "value": "up"}]}
         self.clock.return_value = 1100
         self.assertTrue(payments.active_parts())
         self.threads.assert_called_once_with(target=payments.record_rule_snapshot, args=(run, 1100), daemon=True)
@@ -131,7 +141,8 @@ class PaymentsLifecycleTests(LifecycleFixture):
         self.assertEqual(payments.active_parts(), [])
         self.threads.assert_called_once()
         self.assertEqual(self.rules_api.call_args_list, [
-            call(payments.PROM + "/api/v1/rules?type=alert&exclude_alerts=true", timeout=1),
+            call(payments.PROM + "/api/v1/rules?exclude_alerts=true", timeout=1),
+            call(payments.PROM + "/api/v1/parse_query?query=up", timeout=1),
             call(payments.PROM + "/metrics", timeout=1),
         ])
 
@@ -142,10 +153,152 @@ class PaymentsLifecycleTests(LifecycleFixture):
         snapshots = {record["run_id"]: record["rules"] for record in map(json.loads, self.log.read_text().splitlines())
                      if record["event"] == "rule_snapshot"}
         self.assertEqual(snapshots[run], [
-            {"file": "shop.yml", "group": "shop", "name": "Checkout", "duration": hold, "labels": {"variant": label}}
+            {"file": "shop.yml", "group": "shop", "name": "Checkout", "duration": hold, "labels": {"variant": label},
+             "evaluation_groups": ["/etc/prometheus/rules/shop.yml;shop"]}
             for label, hold in (("fast", 20), ("slow", 180))
         ])
         self.assertEqual([r["duration"] for r in snapshots[later]], [60, 180])
+
+    def test_snapshot_tracks_transitive_producers_and_only_marks_unproven_alerts_unknown(self) -> None:
+        def selector(name, op="="):
+            return {"type": "vectorSelector", "matchers": [{"name": "__name__", "type": op, "value": name}]}
+
+        def record(name, query):
+            return {"type": "recording", "name": name, "query": query}
+
+        def alert(name, query):
+            return {"type": "alerting", "name": name, "query": query, "duration": 3}
+
+        def group(file, rules):
+            return {"file": file, "name": "same", "rules": rules}
+
+        self.rules["data"]["groups"] = [
+            group("/a.yml", [alert("Chain", "derived"), alert("Direct", "requests"), alert("Uncertain", "broken"),
+                             alert("Regex", "by_name"), alert("Synthetic", "reads_alerts"),
+                             {**alert("Template", "requests"), "labels": {"x": '{{ query "derived" | first | value }}'}}]),
+            group("/b.yml", [record("derived", "upstream")]),
+            group("/c.yml", [record("upstream", "derived")]),  # Circular recording names.
+            group("/d.yml", [record("upstream", "requests")]),  # Another possible producer.
+            group("/e.yml", [record("broken", "future syntax")]),
+        ]
+        self.parsed = {name: selector(name) for name in ("derived", "upstream", "requests", "broken")}
+        self.parsed.update({
+            "by_name": {"type": "binaryExpr", "lhs": selector("derive.*|upstream", "=~"),
+                        "rhs": {"type": "numberLiteral", "val": "1"}},
+            "reads_alerts": selector("ALERTS_FOR_STATE"),
+            "future syntax": {"type": "unknownNode"},
+        })
+        reload_ts, rules = payments.rule_snapshot(1000)
+        self.assertEqual(reload_ts, 900)
+        rows = {row["name"]: row for row in rules}
+        for name in ("Chain", "Regex"):
+            self.assertEqual(rows[name]["evaluation_groups"], [p + ";same" for p in ("/a.yml", "/b.yml", "/c.yml", "/d.yml")])
+        self.assertEqual(rows["Direct"]["evaluation_groups"], ["/a.yml;same"])
+        for name in ("Uncertain", "Synthetic", "Template"):
+            self.assertNotIn("evaluation_groups", rows[name])
+            self.assertEqual(rows[name]["duration"], 3)
+        parsed_queries = [call.args[0] for call in self.rules_api.call_args_list if "/parse_query?" in call.args[0]]
+        self.assertEqual(len(parsed_queries), len(set(parsed_queries)))
+
+    def test_selectors_distinguish_fixed_record_labels_and_retain_inherited_labels(self):
+        def select(metric, op=None, value=None):
+            matchers = [{"name": "__name__", "type": "=", "value": metric}]
+            if op:
+                matchers.append({"name": "zone", "type": op, "value": value})
+            return {"type": "vectorSelector", "matchers": matchers}
+
+        self.parsed = {
+            "source": select("requests"),
+            "east": select("rec", "=", "east"),
+            "others": select("rec", "!~", "east|fr.*"),
+            "nonempty": select("rec", "!=", ""),
+            "empty": select("rec", "=", ""),
+            "both": {"type": "binaryExpr", "lhs": select("rec", "=", "east"), "rhs": select("rec", "=~", "eu.*")},
+            "chain": select("east_record"),
+        }
+        cases = {
+            "east": ["east", "inherited"],
+            "others": ["eu", "empty", "inherited"],
+            "nonempty": ["east", "eu", "inherited"],
+            "empty": ["empty", "inherited"],
+            "both": ["east", "eu", "inherited"],
+            "chain": ["alias", "east", "inherited"],
+        }
+        groups = self.rules["data"]["groups"]
+        for group, value in (("east", "east"), ("eu", "europe"), ("empty", ""), ("inherited", None)):
+            labels = {} if value is None else {"zone": value}
+            groups.append({"file": "/r", "name": group, "rules": [
+                {"type": "recording", "name": "rec", "query": "source", "labels": labels},
+            ]})
+        groups.append({"file": "/r", "name": "alias", "rules": [
+            {"type": "recording", "name": "east_record", "query": "east"},
+        ]})
+        groups.append({"file": "/r", "name": "alerts", "rules": [
+            {"type": "alerting", "name": query, "query": query, "duration": 0} for query in cases
+        ]})
+        _, rules = payments.rule_snapshot(1000)
+        for rule in rules:
+            with self.subTest(rule=rule["name"]):
+                expected = ["alerts", *cases[rule["name"]]]
+                self.assertEqual(rule["evaluation_groups"], sorted("/r;" + group for group in expected))
+
+    def test_watcher_records_changed_and_restored_graphs_under_their_validated_reload_epochs(self):
+        alert = {"type": "alerting", "name": "Checkout", "query": "requests", "duration": 3}
+        self.rules["data"]["groups"] = [
+            {"name": "alerts", "file": "/a", "rules": [alert]},
+            {"name": "record", "file": "/r", "rules": [{"name": "rec", "type": "recording", "query": "requests"}]},
+        ]
+        for name in ("requests", "rec"):
+            self.parsed[name] = {"type": "vectorSelector", "matchers": [{"name": "__name__", "type": "=", "value": name}]}
+        run = self.start()
+        payments.active_parts()
+        self.run_worker()
+
+        def epoch(ts):
+            self.metrics = (f"prometheus_config_last_reload_success_timestamp_seconds {ts}\n"
+                            "prometheus_config_last_reload_successful 1\n").encode()
+
+        def tick(seconds):
+            self.clock.return_value += seconds
+            now = self.clock.return_value
+            if now == 1008:
+                epoch(1007)
+                alert["query"] = "rec"
+            if now == 1016:
+                epoch(1015)
+                alert["query"] = "requests"
+            if now >= 1024:
+                fault.stop()
+
+        def response(url, timeout):
+            if "/api/v1/rules?" in url and self.clock.return_value == 1016:
+                epoch(1016)  # A second reload races the graph read; 1015 cannot be certified.
+            return self.prometheus_response(url, timeout)
+
+        self.rules_api.side_effect = response
+        with patch.object(payments.time, "sleep", side_effect=tick), self.assertLogs(payments.app.logger):
+            self.watch(run, 1000, 900)
+        captures = [r for r in map(json.loads, self.log.read_text().splitlines()) if "reload_ts" in r]
+        self.assertEqual([(r["event"], r["reload_ts"]) for r in captures],
+                         [("rule_snapshot", 900), ("rule_dependencies", 1007), ("rule_dependencies", 1016)])
+        self.assertEqual([r["rules"][0]["evaluation_groups"] for r in captures],
+                         [["/a;alerts"], ["/a;alerts", "/r;record"], ["/a;alerts"]])
+
+    def test_restart_resumes_the_latest_epoch_once_and_late_workers_cannot_append(self):
+        run = self.start()
+        payments.active_parts()
+        self.run_worker()
+        self.clock.return_value = 1010
+        self.assertTrue(payments.save_rule_snapshot(run, 1000, "rule_dependencies", (1005, [])))
+        self.assertTrue(payments.save_rule_snapshot(run, 1000, "rule_dependencies", (1005, [])))
+        payments._watched_run = payments._observation = None
+        payments.active_parts()
+        self.assertEqual(self.threads.call_args.kwargs["target"], payments.resume_rule_watch)
+        self.run_worker()
+        self.watch_mock.assert_called_with(run, 1010, 1005)
+        self.start()
+        self.assertFalse(payments.save_rule_snapshot(run, 1000, "rule_dependencies", (1009, [])))
+        self.assertEqual(self.transitions().count(("rule_dependencies", run)), 1)
 
     def test_failed_capture_does_not_change_fault_or_get_retried(self) -> None:
         self.rules_api.side_effect = TimeoutError("timeout")
