@@ -4,8 +4,11 @@ import logging
 import math
 import os
 import random
+import re
 import time
+import urllib.parse
 import urllib.request
+from functools import cache
 from http.client import HTTPException
 from threading import Lock, Thread
 
@@ -14,12 +17,14 @@ from flask import Flask, jsonify, request
 STATE = "/state/active.json"
 LOG = "/state/fault.log"
 PROM = os.environ.get("PROM_URL", "http://prometheus:9090")
+RELOAD_POLL_SECONDS = 4
 
 app = Flask(__name__)
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 _lock = Lock()
 _observation = None
+_watched_run = None
 
 
 def load_state():
@@ -79,53 +84,162 @@ def last_successful_reload() -> float:
     return last_reload
 
 
-def rule_snapshot(activated_at: float) -> list[dict] | None:
-    """Read the loaded definitions once, when the first request activates a run."""
+def could_match(matcher: dict, fixed_labels: dict[str, str]) -> bool:
+    """Only fixed output labels can exclude a producer; expression labels may be inherited."""
+    key, op, value = matcher["name"], matcher["type"], matcher["value"]
+    if key not in fixed_labels:
+        return True
+    actual = fixed_labels[key]
+    if op == "=":
+        return actual == value
+    if op == "!=":
+        return actual != value
+    if op not in {"=~", "!~"}:
+        raise ValueError("unknown label matcher")
+    # Prometheus fully anchors regexes. Don't interpret arbitrary RE2 patterns as Python regex.
+    alternatives = value.split("|")
+    if not all(re.fullmatch(r"[A-Za-z0-9_:\-]*(?:\.\*)?", item) for item in alternatives):
+        return True
+    matches = any(actual.startswith(item[:-2]) if item.endswith(".*") else actual == item for item in alternatives)
+    return matches if op == "=~" else not matches
+
+
+def query_selectors(node: dict):
+    kind = node["type"]
+    if kind in {"vectorSelector", "matrixSelector"}:
+        yield node["matchers"]
+        return
+    if kind in {"numberLiteral", "stringLiteral"}:
+        return
+    if kind == "call":
+        children = node["args"]
+        if node["func"]["name"] == "info":
+            raise ValueError("implicit info series")
+    elif kind == "binaryExpr":
+        children = [node["lhs"], node["rhs"]]
+    elif kind == "aggregation":
+        children = [node["expr"]]
+        if node["param"] is not None:
+            children.append(node["param"])
+    elif kind in {"subquery", "parenExpr", "unaryExpr"}:
+        children = [node["expr"]]
+    else:
+        raise ValueError("unknown expression node")
+    for child in children:
+        yield from query_selectors(child)
+
+
+def add_evaluation_groups(alerts, producers):
+    @cache
+    def inputs(query):
+        if not isinstance(query, str) or not query:
+            return None
+        params = urllib.parse.urlencode({"query": query})
+        try:
+            with urllib.request.urlopen(PROM + "/api/v1/parse_query?" + params, timeout=1) as response:
+                parsed = json.load(response)
+            if parsed["status"] == "success":
+                matched = set()
+                for matchers in query_selectors(parsed["data"]):
+                    for metric in ("ALERTS", "ALERTS_FOR_STATE"):
+                        if all(could_match(m, {"__name__": metric}) for m in matchers):
+                            return None
+                    for labels, group_key, upstream in producers:
+                        if all(could_match(m, labels) for m in matchers):
+                            matched.add((group_key, upstream))
+                return matched
+        except (OSError, HTTPException, KeyError, TypeError, ValueError, RecursionError):
+            pass
+        return None
+
+    for alert, own_group, expression in alerts:
+        # A template query can change an alert instance's labels independently of the main expression.
+        if any("{{" in value and "query" in value for value in alert["labels"].values()):
+            continue
+        groups = {own_group}
+        queries = [expression]
+        visited = set()
+        while queries:
+            query = queries.pop()
+            if query in visited:
+                continue
+            visited.add(query)
+            matched = inputs(query)
+            if matched is None:
+                break  # Preserve the alert settings, but do not claim proven independence.
+            for group_key, upstream in matched:
+                groups.add(group_key)
+                queries.append(upstream)
+        else:
+            alert["evaluation_groups"] = sorted(groups)
+
+
+def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
+    """Read one configuration and bind its dependency graph to the observed reload epoch."""
     try:
-        with urllib.request.urlopen(PROM + "/api/v1/rules?type=alert&exclude_alerts=true", timeout=1) as response:
+        with urllib.request.urlopen(PROM + "/api/v1/rules?exclude_alerts=true", timeout=1) as response:
             answer = json.load(response)
         groups = answer["data"]["groups"]
         if answer["status"] != "success" or not isinstance(groups, list) or answer["data"].get("groupNextToken"):
             raise ValueError("incomplete rule inventory")
-        snapshot = []
+        alerts = []
+        producers = []
         for group in groups:
             file = os.path.basename(group["file"])
             group_name = group["name"]
             if not file or not isinstance(group_name, str) or not group_name or not isinstance(group["rules"], list):
                 raise ValueError("invalid rule group")
+            group_key = group["file"] + ";" + group_name
             for rule in group["rules"]:
-                name, duration = rule["name"], rule["duration"]
+                name = rule["name"]
+                if not isinstance(name, str) or not name:
+                    raise ValueError("invalid rule name")
+                query = rule.get("query")
+                if not isinstance(query, str):
+                    query = None
                 labels = rule.get("labels", {})
-                if rule["type"] != "alerting" or not isinstance(name, str) or not name:
+                if not isinstance(labels, dict) or not all(isinstance(v, str) for v in labels.values()):
+                    raise ValueError("invalid rule labels")
+                if rule["type"] == "recording":
+                    # The rules API returns effective labels after group/rule overrides.
+                    producers.append(({**labels, "__name__": name}, group_key, query))
+                    continue
+                duration = rule["duration"]
+                if rule["type"] != "alerting":
                     raise ValueError("invalid alerting rule")
                 if type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0:
                     raise ValueError("invalid rule duration")
-                if not isinstance(labels, dict) or not all(isinstance(v, str) for v in labels.values()):
-                    raise ValueError("invalid rule labels")
-                snapshot.append({"file": file, "group": group_name, "name": name, "labels": labels, "duration": duration})
+                alert = {"file": file, "group": group_name, "name": name, "labels": labels, "duration": duration}
+                alerts.append((alert, group_key, query))
+        add_evaluation_groups(alerts, producers)
         # A delayed worker may already be seeing the next rule configuration.
-        if last_successful_reload() > activated_at:
-            raise ValueError("configuration reloaded after activation")
-        return snapshot
+        reload_ts = last_successful_reload()
+        if reload_ts > cutoff:
+            raise ValueError("configuration changed during snapshot")
+        return reload_ts, [alert for alert, _, _ in alerts]
     except (OSError, HTTPException, KeyError, TypeError, ValueError, OverflowError) as error:
-        app.logger.warning("장애 활성화 시점의 알람 룰을 기록하지 못함: %s", error)
+        app.logger.warning("알람 룰 설정을 확인하지 못함: %s", error)
         return None
 
 
-def record_rule_snapshot(run_id: str, activated_at: float) -> None:
-    rules = rule_snapshot(activated_at)
-    if rules is None:
-        return
+def save_rule_snapshot(run_id: str, activated_at: float, event: str, snapshot: tuple[float, list[dict]]) -> bool:
+    reload_ts, rules = snapshot
     captured_at = time.time()
     try:
         with open(LOG, "a+b", buffering=0) as log:
             fcntl.flock(log, fcntl.LOCK_EX)
             state = load_state()
             if not state or state.get("run_id") != run_id:
-                return
+                return False
             if not activated_at <= captured_at <= time.time() < state["end"] or observed_event(log, state) != "on":
-                return
-            record = {"event": "rule_snapshot", "run_id": run_id, "ts": captured_at, "rules": rules}
+                return False
+            if event == "rule_dependencies":
+                last = latest_rule_snapshot(log, run_id)
+                if last is None:
+                    return False
+                if last["reload_ts"] >= reload_ts:
+                    return True  # Another payments worker already recorded this or a newer epoch.
+            record = {"event": event, "run_id": run_id, "ts": captured_at, "reload_ts": reload_ts, "rules": rules}
             line = (json.dumps(record) + "\n").encode()
             checkpoint = log.seek(0, os.SEEK_END)
             try:
@@ -134,12 +248,61 @@ def record_rule_snapshot(run_id: str, activated_at: float) -> None:
             except OSError:
                 log.truncate(checkpoint)
                 raise
+            return True
     except OSError as error:
         app.logger.warning("알람 룰 기록을 저장하지 못함: %s", error)
+        return False
+
+
+def watch_rule_dependencies(run_id: str, activated_at: float, previous_reload: float) -> None:
+    while True:
+        time.sleep(RELOAD_POLL_SECONDS)
+        state = load_state()
+        if not state or state.get("run_id") != run_id or time.time() >= state["end"]:
+            return
+        try:
+            current = last_successful_reload()
+        except (OSError, HTTPException, ValueError):
+            continue
+        if current == previous_reload:
+            continue
+        snapshot = rule_snapshot(current)
+        if snapshot is None or snapshot[0] != current:
+            continue  # Retry the current epoch; never associate rules from a racing reload.
+        if not save_rule_snapshot(run_id, activated_at, "rule_dependencies", snapshot):
+            return
+        previous_reload = current
+
+
+def record_rule_snapshot(run_id: str, activated_at: float) -> None:
+    snapshot = rule_snapshot(activated_at)
+    if snapshot is not None and save_rule_snapshot(run_id, activated_at, "rule_snapshot", snapshot):
+        watch_rule_dependencies(run_id, activated_at, snapshot[0])
+
+
+def latest_rule_snapshot(log, run_id):
+    log.seek(0)
+    latest = None
+    for line in log:
+        if line.strip():
+            record = json.loads(line)
+            if (record.get("run_id") == run_id and record["event"] in {"rule_snapshot", "rule_dependencies"}
+                    and record.get("reload_ts") is not None):
+                latest = record
+    return latest
+
+
+def resume_rule_watch(run_id: str, now: float) -> None:
+    with open(LOG, "rb") as log:
+        fcntl.flock(log, fcntl.LOCK_SH)
+        last = latest_rule_snapshot(log, run_id)
+    if last is not None:
+        watch_rule_dependencies(run_id, now, last["reload_ts"])
 
 
 def active_parts():
-    global _observation
+    global _observation, _watched_run
+    worker = None
     with _lock, open(LOG, "a+") as log:
         fcntl.flock(log, fcntl.LOCK_EX)
         s = load_state()
@@ -168,9 +331,12 @@ def active_parts():
             previous = event["event"]
             size = os.fstat(log.fileno()).st_size
         _observation = (identity, size, previous)
-    if event is not None and event["event"] == "on" and s.get("run_id"):
+        if on and s.get("run_id") and _watched_run != s["run_id"]:
+            _watched_run = s["run_id"]
+            worker = record_rule_snapshot if event else resume_rule_watch
+    if worker is not None:
         try:
-            Thread(target=record_rule_snapshot, args=(s["run_id"], now), daemon=True).start()
+            Thread(target=worker, args=(s["run_id"], now), daemon=True).start()
         except RuntimeError as error:
             app.logger.warning("알람 룰 기록을 시작하지 못함: %s", error)
     return s["parts"] if on else []
