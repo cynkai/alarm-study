@@ -222,7 +222,7 @@ def alert_samples(name, state, ticks, **labels):
 
 
 class ScopedResultTests(unittest.TestCase):
-    def result(self, rules, failures, series=None, *, now=1200, as_json=True, reloads=(), journal=()):
+    def result(self, rules, failures, series=None, *, now=1200, as_json=True, reloads=(), journal=(), receipts=()):
         events = [
             {"event": "armed", "run_id": "chosen", "start": 1000, "end": 1060},
             {"event": "on", "run_id": "chosen", "ts": 1000},
@@ -232,6 +232,7 @@ class ScopedResultTests(unittest.TestCase):
         for epoch, definitions in journal:
             events.append({"event": "rule_dependencies", "run_id": "chosen", "ts": epoch + 0.5,
                            "reload_ts": epoch, "rules": definitions})
+        events.extend(receipts)
 
         def api(path, params):
             if path == "/api/v1/query_range":
@@ -251,7 +252,10 @@ class ScopedResultTests(unittest.TestCase):
                         steps = (steps,)
                     counters[group] = [3 + sum(step <= ts for step in steps) for ts in times]
             active_epochs = [max(epoch for epoch in (200, *reloads) if epoch <= ts) for ts in times]
-            return {"result": observations(times, counters, reloads=active_epochs)}
+            rows = observations(times, counters, reloads=active_epochs)
+            rows.append({"metric": {"__name__": "process_start_time_seconds", "job": "prometheus",
+                                    "instance": "localhost:9090"}, "values": [[ts, "100"] for ts in times]})
+            return {"result": rows}
 
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory, "fault.log")
@@ -267,6 +271,49 @@ class ScopedResultTests(unittest.TestCase):
             ):
                 code = check.result(run_id="chosen", as_json=as_json)
         return code, output.getvalue(), errors.getvalue()
+
+    def test_one_failed_record_in_shared_group_preserves_other_record_consumers(self):
+        def consumer(source):
+            return {**checkout_rule(source, RECORD),
+                    "evaluation_rules": {ALERT_GROUP: ["CheckoutFailure"], RECORD: [source]}}
+
+        good, bad = consumer("good"), consumer("broken")
+        samples = [alert_samples("CheckoutFailure", "firing", [1010, 1015, 1020], **good["labels"])]
+        receipt = {"event": "rule_failures", "run_id": "chosen", "ts": 1009, "group": RECORD,
+                   "process_start": 100, "reload_ts": 200, "first_failure": 4, "last_failure": 4,
+                   "rules": ["broken"], "evaluation_ts": 1008, "evaluation_end": 1008.1}
+        second = {**receipt, "ts": 1014, "evaluation_ts": 1013, "evaluation_end": 1013.1,
+                  "first_failure": 5, "last_failure": 5}
+        counts = {RECORD: (1008, 1013)}
+        for now, as_json in ((1030, False), (1200, True)):
+            code, output, _ = self.result([good, bad], counts, samples, now=now, as_json=as_json,
+                                           receipts=[receipt, {**receipt, "ts": 1009.2}, second])
+            self.assertEqual(code, 1)
+            if as_json:
+                by_source = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+                self.assertEqual(by_source["good"]["firing_seconds"], 15)
+                self.assertEqual(by_source["good"]["new_firing_count"], 1)
+                self.assertNotIn("new_firing_count", by_source["broken"])
+                self.assertEqual(by_source["broken"]["evaluation_gaps"][0]["rule"], "broken")
+            else:
+                self.assertIn("broken 평가 실패", output)
+                self.assertIn("새 울림 1회", output)
+
+        # Every counter increment needs direct evidence from the selected run, process and round.
+        for replacement in (None, {"run_id": "other"}, {"process_start": 90}, {"reload_ts": 150},
+                            {"first_failure": 4}, {"evaluation_end": 1016, "ts": 1016.1}, {"rules": []}):
+            records = [receipt] if replacement is None else [receipt, {**second, **replacement}]
+            with self.subTest(replacement=replacement):
+                code, output, errors = self.result([good, bad], counts, receipts=records)
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn(RECORD, errors)
+
+        # Historical graphs with only group dependencies still abstain on that group.
+        old = checkout_rule("legacy", RECORD)
+        _, output, _ = self.result([good, old], counts, samples, receipts=[receipt, second])
+        rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+        self.assertEqual(rows["good"]["new_firing_count"], 1)
+        self.assertEqual(rows["legacy"]["evaluation_status"], "withheld")
 
     def test_same_name_partial_result_keeps_independent_firing_and_pending(self):
         direct = checkout_rule("http")
@@ -380,6 +427,32 @@ class ScopedResultTests(unittest.TestCase):
             gap, = by_source[source]["evaluation_gaps"]
             self.assertEqual((gap["timestamp"], gap["until"]), bounds)
         self.assertEqual(by_source["http"]["new_firing_count"], 0)
+
+    def test_reload_needs_counter_continuity_and_every_witnessed_graph(self):
+        base = [checkout_rule("A", RECORD), checkout_rule("B", RECORD)]
+        for r in base:
+            r["evaluation_rules"] = {RECORD: [r["labels"]["source"]], ALERT_GROUP: [r["name"]]}
+        receipt = {"event": "rule_failures", "run_id": "chosen", "ts": 1012, "group": RECORD, "process_start": 100,
+                   "reload_ts": 1004, "first_failure": 4, "last_failure": 4, "rules": ["B"],
+                   "evaluation_ts": 1011, "evaluation_end": 1011.1}
+        bridge = {"event": "rule_counter_continuity", "run_id": "chosen", "ts": 1004.8, "group": RECORD,
+                  "process_start": 100, "previous_reload_ts": 200, "reload_ts": 1004, "failures": 3}
+        kwargs = {"reloads": (1004,), "journal": [(1004, base)]}
+        # The source group can disappear and return with the same counter values.
+        for counts in ({RECORD: 1011}, {}):
+            code, output, errors = self.result(base, counts, receipts=[receipt], **kwargs)
+            self.assertEqual((code, output), (1, ""))
+            self.assertIn(RECORD, errors)
+        code, output, _ = self.result(base, {RECORD: 1011}, [], receipts=[bridge, receipt], **kwargs)
+        self.assertEqual(code, 1)
+        rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+        self.assertEqual(rows["A"]["new_firing_count"], 0)
+        self.assertEqual(rows["B"]["evaluation_gaps"][0]["rule"], "B")
+        # The counters span two reloads between scrapes; the failed evaluation used the middle graph.
+        next_bridge = {**bridge, "previous_reload_ts": 1004, "reload_ts": 1013, "ts": 1013.7, "failures": 4}
+        code, output, _ = self.result(base, {RECORD: 1011}, reloads=(1004, 1013), journal=[(1013, base)],
+                                      receipts=[bridge, receipt, next_bridge])
+        self.assertEqual((code, output), (1, ""))
 
     def test_ambiguity_between_withheld_rules_does_not_hide_unrelated_firing(self):
         first = checkout_rule("record", RECORD)
