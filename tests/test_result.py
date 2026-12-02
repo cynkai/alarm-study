@@ -70,6 +70,7 @@ class ResultTests(unittest.TestCase):
                 redirect_stdout(output),
                 patch.object(check, "LOG", path),
                 patch.object(check.time, "time", return_value=now),
+                patch.object(check, "first_rule_evaluation_gap", return_value=None),
                 patch.object(check, "api", side_effect=responses) as api,
             ):
                 code = check.result(as_json=as_json, run_id=run_id)
