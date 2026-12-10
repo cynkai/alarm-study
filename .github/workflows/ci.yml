@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Unit tests (Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            app/requirements.txt
+            payments/requirements.txt
+      - run: python -m pip install -r app/requirements.txt -r payments/requirements.txt
+      - run: python -m unittest discover -s tests -v
+
+  config:
+    name: Prometheus, Alertmanager and Compose config
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Same image tags as compose.yaml, so the checks use the versions the lab runs.
+      - name: promtool check config (includes rule files)
+        run: >-
+          docker run --rm -v "$PWD/prometheus:/etc/prometheus:ro" --entrypoint promtool
+          prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
+      - name: promtool check rules
+        run: >-
+          docker run --rm -v "$PWD/prometheus:/etc/prometheus:ro" --entrypoint /bin/sh
+          prom/prometheus:v3.5.0 -c 'promtool check rules /etc/prometheus/rules/*.y*ml'
+      - name: amtool check-config
+        run: >-
+          docker run --rm -v "$PWD/alertmanager:/etc/alertmanager:ro" --entrypoint amtool
+          prom/alertmanager:v0.28.1 check-config /etc/alertmanager/alertmanager.yml
+      - name: docker compose config
+        run: docker compose config --quiet
