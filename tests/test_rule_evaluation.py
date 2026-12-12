@@ -221,6 +221,11 @@ def alert_samples(name, state, ticks, **labels):
     return {"metric": {"alertname": name, "alertstate": state, **labels}, "values": [[t, "1"] for t in ticks]}
 
 
+def record_consumer(source):
+    return {**checkout_rule(source, RECORD),
+            "evaluation_rules": {ALERT_GROUP: ["CheckoutFailure"], RECORD: [source]}}
+
+
 class ScopedResultTests(unittest.TestCase):
     def result(self, rules, failures, series=None, *, now=1200, as_json=True, reloads=(), journal=(), receipts=(),
                during_wait=(), run_id="chosen"):
@@ -323,11 +328,7 @@ class ScopedResultTests(unittest.TestCase):
         self.assertEqual((report["rule_snapshot_status"], report["alerts"]), ("unavailable", []))
 
     def test_one_failed_record_in_shared_group_preserves_other_record_consumers(self):
-        def consumer(source):
-            return {**checkout_rule(source, RECORD),
-                    "evaluation_rules": {ALERT_GROUP: ["CheckoutFailure"], RECORD: [source]}}
-
-        good, bad = consumer("good"), consumer("broken")
+        good, bad = record_consumer("good"), record_consumer("broken")
         samples = [alert_samples("CheckoutFailure", "firing", [1010, 1015, 1020], **good["labels"])]
         receipt = {"event": "rule_failures", "run_id": "chosen", "ts": 1009, "group": RECORD,
                    "process_start": 100, "reload_ts": 200, "first_failure": 4, "last_failure": 4,
@@ -351,7 +352,8 @@ class ScopedResultTests(unittest.TestCase):
 
         # Every counter increment needs direct evidence from the selected run, process and round.
         for replacement in (None, {"run_id": "other"}, {"process_start": 90}, {"reload_ts": 150},
-                            {"first_failure": 4}, {"evaluation_end": 1016, "ts": 1016.1}, {"rules": []}):
+                            {"first_failure": 4}, {"evaluation_ts": 1016, "evaluation_end": 1016.1, "ts": 1017},
+                            {"rules": []}):
             records = [receipt] if replacement is None else [receipt, {**second, **replacement}]
             with self.subTest(replacement=replacement):
                 code, output, errors = self.result([good, bad], counts, receipts=records)
@@ -364,6 +366,74 @@ class ScopedResultTests(unittest.TestCase):
         rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
         self.assertEqual(rows["good"]["new_firing_count"], 1)
         self.assertEqual(rows["legacy"]["evaluation_status"], "withheld")
+
+    def test_single_failure_in_round_spanning_scrape_uses_observed_counter_ordinal(self):
+        good, bad = record_consumer("good"), record_consumer("broken")
+        samples = [alert_samples("CheckoutFailure", "firing", [1010, 1015, 1020], **good["labels"])]
+        earlier = {"event": "rule_failures", "run_id": "chosen", "ts": 1009, "group": RECORD,
+                   "process_start": 100, "reload_ts": 200, "first_failure": 4, "last_failure": 4,
+                   "rules": ["unused"], "evaluation_ts": 1008, "evaluation_end": 1008.1}
+        spanning = {**earlier, "ts": 1016, "first_failure": 5, "last_failure": 5, "rules": ["broken"],
+                    "evaluation_ts": 1014.9, "evaluation_end": 1015.1}
+        # The 1015 self-scrape may see either 4 or 5 despite the same completed round.
+        for increment, bracket in ((1014.95, (1000, 1015)), (1015.05, (1015, 1030))):
+            with self.subTest(increment=increment):
+                code, output, errors = self.result([good, bad], {RECORD: (1008, increment)}, samples,
+                                                   receipts=[earlier, spanning])
+                self.assertEqual(code, 1)
+                self.assertTrue(output, errors)
+                rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+                self.assertEqual((rows["good"]["new_firing_count"], rows["good"]["firing_seconds"]), (1, 15))
+                gap, = rows["broken"]["evaluation_gaps"]
+                self.assertEqual(gap["rule"], "broken")
+                self.assertEqual((gap["timestamp"], gap["until"]), bracket)
+
+    def test_ambiguous_or_incomplete_round_at_scrape_keeps_group_withheld(self):
+        good, bad = record_consumer("good"), record_consumer("broken")
+        receipt = {"event": "rule_failures", "run_id": "chosen", "ts": 1016, "group": RECORD,
+                   "process_start": 100, "reload_ts": 200, "first_failure": 4, "last_failure": 4,
+                   "rules": ["broken"], "evaluation_ts": 1014.9, "evaluation_end": 1015.1}
+        overlapping = {**receipt, "first_failure": 5, "last_failure": 5,
+                       "evaluation_ts": 1015.01, "evaluation_end": 1015.2}
+        for scenario, increments, records in (
+            ("missing ordinal", (1015.05, 1016), [receipt]),
+            ("conflicting witnesses", (1015.05,), [receipt, {**receipt, "rules": ["other"]}]),
+            ("split multi-failure round", (1014.95, 1015.05), [{**receipt, "last_failure": 5}]),
+            ("overlapping rounds in one counter delta", (1015.05, 1015.15), [receipt, overlapping]),
+            ("overlapping rounds in adjacent deltas", (1014.95, 1015.15), [receipt, overlapping]),
+        ):
+            with self.subTest(scenario=scenario):
+                code, output, errors = self.result([good, bad], {RECORD: increments}, receipts=records)
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn(RECORD, errors)
+
+    def test_flat_counter_across_reload_checks_whether_preceding_scrape_saw_the_failure(self):
+        good, broken = record_consumer("good"), record_consumer("broken")
+        direct = checkout_rule("http")
+        rules = [good, broken, direct]
+        samples = [alert_samples("CheckoutFailure", "firing", [1020, 1025], **r["labels"]) for r in (good, direct)]
+        receipt = {"event": "rule_failures", "run_id": "chosen", "ts": 1016, "group": RECORD,
+                   "process_start": 100, "reload_ts": 200, "first_failure": 4, "last_failure": 4,
+                   "rules": ["broken"], "evaluation_ts": 1014.9, "evaluation_end": 1015.1}
+        new_graph = {"event": "rule_dependencies", "run_id": "chosen", "ts": 1020.5, "reload_ts": 1020, "rules": rules}
+        # With count 3 at both 1015 and 1030, the reload masked failure 4.
+        # With count 4 at both scrapes, the old group already reported it at 1015.
+        for already_counted in (False, True):
+            with self.subTest(already_counted=already_counted):
+                counts = {RECORD: (1014.95,)} if already_counted else {}
+                code, output, _ = self.result(rules, counts, samples, reloads=(1020,), receipts=[receipt, new_graph])
+                self.assertEqual(code, 1)
+                rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+                self.assertEqual((rows["http"]["new_firing_count"], rows["http"]["firing_seconds"]), (1, 10))
+                if already_counted:
+                    self.assertEqual((rows["good"]["new_firing_count"], rows["good"]["firing_seconds"]), (1, 10))
+                    gap, = rows["broken"]["evaluation_gaps"]
+                    self.assertEqual((gap["rule"], gap["timestamp"], gap["until"]), ("broken", 1000, 1015))
+                else:
+                    for source in ("good", "broken"):
+                        gap, = rows[source]["evaluation_gaps"]
+                        self.assertEqual((gap["reason"], gap["group"], gap["timestamp"]), ("rule_coverage", RECORD, 1015))
+                        self.assertNotIn("new_firing_count", rows[source])
 
     def test_same_name_partial_result_keeps_independent_firing_and_pending(self):
         direct = checkout_rule("http")
