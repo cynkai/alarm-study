@@ -132,6 +132,54 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(output.count("장애 중 울림 없음"), 2)
         self.assertEqual(calls[0].args[1]["time"], 1017)
 
+    def test_long_run_keeps_alerts_on_one_grid_across_range_queries(self):
+        fault_on = 1000.125
+        start = fault_on - 600
+        chunk_seconds = 11000 * 5
+        split = start + 3 * chunk_seconds
+        end = split + 11.75
+        events = [{"event": "armed", "start": fault_on, "end": end},
+                  {"event": "on", "ts": fault_on}]
+        history = [
+            series("Checkout", "firing", [split - 5, split, split + 5], variant="fast"),
+            series("Checkout", "pending", [split - 5, split, split + 5], variant="slow"),
+            series("Intermittent", "firing", [split - 10, split]),
+            series("Early", "firing", [fault_on]),
+            series("Late", "firing", [split + 10]),
+        ]
+
+        def query_range(path, params):
+            self.assertEqual((path, params["query"], params["step"]), ("/api/v1/query_range", "ALERTS", 5))
+            first, last = params["start"], params["end"]
+            self.assertLessEqual((last - first) // 5 + 1, 11000)
+            self.assertEqual((first - start) % 5, 0)
+            result = []
+            for row in history:
+                values = [v for v in row["values"] if first <= v[0] <= last]
+                if values:
+                    result.append({"metric": row["metric"], "values": values})
+            return {"result": result}
+
+        with (
+            patch.object(check, "first_prometheus_gap", return_value=None),
+            patch.object(check, "first_workload_gap", return_value=None),
+        ):
+            code, output, calls = self.run_result(events, end + 60, query_range, as_json=True)
+        self.assertEqual(code, 0)
+        # The second query has no ALERTS samples. Later firings must still be read.
+        self.assertEqual([call.args[1]["start"] for call in calls],
+                         [start + i * chunk_seconds for i in range(4)])
+        rows = {(r["name"], r.get("observed_labels", {}).get("variant")): r
+                for r in json.loads(output)["alerts"]}
+        fast, slow = rows["Checkout", "fast"], rows["Checkout", "slow"]
+        self.assertEqual((fast["new_firing_count"], fast["first_new_firing_ts"], fast["firing_seconds"]),
+                         (1, split - 5, 15))
+        self.assertEqual((slow["new_pending_count"], slow["longest_new_pending_seconds"]), (1, 15))
+        intermittent = rows["Intermittent", None]
+        self.assertEqual((intermittent["new_firing_count"], intermittent["firing_seconds"]), (2, 10))
+        self.assertEqual(rows["Early", None]["first_new_firing_ts"], fault_on)
+        self.assertEqual(rows["Late", None]["firing_seconds"], 1.75)
+
     def quiet_rule_api(self, app, end):
         def respond(path, params=None):
             if path == "/api/v1/query":
