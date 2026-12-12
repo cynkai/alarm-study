@@ -63,7 +63,11 @@ docker compose run --rm check
 
 룰 파일의 문법을 검사하고, 파일에 선언한 `alert`와 `record` 룰이 Prometheus에 로드되어 정상적으로 평가됐는지 확인합니다. `record`는 식의 결과를 새 지표로 저장하는 룰입니다. 예전에 만든 지표가 남아 있어도 지금 그 룰의 평가가 실패하면 점검은 종료 코드 1을 반환하고 Prometheus의 오류 메시지를 표시합니다.
 
-같은 그룹에 이름이 같은 룰이 여러 개 있으면 종류별 개수와 각 룰의 평가 상태를 확인합니다. 실패한 룰은 출력의 이름과 라벨로 구분할 수 있습니다. 두 종류의 룰 모두 식에 고정 이름으로 지정한 입력 지표가 Prometheus에 있는지 점검합니다. 정규식으로 지정한 지표 이름은 이 검사에서 제외합니다. 실험에는 `alert` 룰이 하나 이상 필요합니다.
+같은 파일·그룹의 동명 룰도 PromQL 식과 그룹 상속·덮어쓰기가 적용된 라벨로 구분합니다. 알람은 `for`, `keep_firing_for`, `annotations`까지 함께 대조합니다. 검사한 파일에서 룰이 빠지거나 추가되거나 설정이 달라지면 파일에만 있는 정의와 Prometheus에만 있는 정의를 표시하고 종료 코드 1을 반환합니다. 룰 나열 순서, 수식의 공백, `1m`과 `60s` 같은 기간 표기는 결과에 영향을 주지 않습니다.
+
+두 종류의 룰 모두 식에 고정 이름으로 지정한 입력 지표가 Prometheus에 있는지 점검합니다. 정규식으로 지정한 지표 이름은 이 검사에서 제외합니다. 실험에는 `alert` 룰이 하나 이상 필요합니다.
+
+기본 Compose 설정에서 `check`의 `/rules`는 Prometheus의 `/etc/prometheus/rules`에 대응합니다. Prometheus 쪽 마운트 경로를 바꾸면 `check` 서비스의 `PROM_RULES_DIR`에도 같은 경로를 지정하세요. 다른 디렉터리의 동명 파일은 별도로 취급합니다.
 
 **2. 장애 걸기**
 
@@ -144,7 +148,7 @@ docker compose run --rm -T check result --run RUN_ID --json
 
 이전 버전의 실행이나 활성화 당시 설정을 확인할 수 없는 실행은 `rule_snapshot_status`가 `unavailable`입니다. 설정을 읽는 도중 리로드되거나 장애가 먼저 끝난 경우도 여기에 해당합니다. 이때는 관측된 라벨 조합별로 Pending과 울림을 표시하고 `configured_for_seconds`는 `null`로 둡니다. 당시 어떤 룰이 한 번도 Pending에 진입하지 않았는지는 확인할 수 없습니다.
 
-결과 계산을 로컬에서 검증하려면 Python 3.12에서 `python3 -m unittest discover -s tests`를 실행하세요. 결제 서비스의 활성화·교체 테스트까지 모두 실행하려면 저장소 루트에서 다음 명령을 사용하세요.
+전체 테스트는 Python 3.12 가상 환경에서 `python -m pip install -r app/requirements.txt -r check/requirements.txt -r payments/requirements.txt`로 의존성을 설치한 뒤 `python -m unittest discover -s tests`로 실행합니다. 결제 서비스 컨테이너에서 장애 활성화·교체와 결과 계산을 검증하려면 저장소 루트에서 다음 명령을 사용하세요.
 
 ```bash
 docker compose run --rm --no-deps -v .:/src:ro -w /src --entrypoint python payments -m unittest discover -s tests
