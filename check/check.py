@@ -2,6 +2,7 @@ import glob
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -11,6 +12,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from itertools import chain
 from typing import Literal
 
@@ -19,6 +21,7 @@ if os.name == "posix":
 
 PROM = os.environ.get("PROM_URL", "http://prometheus:9090")
 RULES_DIR = "/rules"
+PROM_RULES_DIR = os.environ.get("PROM_RULES_DIR", "/etc/prometheus/rules")
 LOG = "/state/fault.log"
 KST = timezone(timedelta(hours=9))
 STEP = 5
@@ -56,24 +59,56 @@ def rule_files():
     return sorted(files)
 
 
-def file_rules(path):
+def read_rule_file(path):
     import yaml
 
+    class RuleLoader(yaml.SafeLoader):
+        def construct_object(self, node, deep=False):
+            # Prometheus reads rule names, expressions and label values as strings.
+            # Keep their spelling (e.g. "0012") while retaining YAML aliases and merges.
+            if isinstance(node, yaml.ScalarNode):
+                if node.tag == "tag:yaml.org,2002:binary":
+                    return self.construct_yaml_binary(node).decode("utf-8", errors="replace")
+                if node.tag != "tag:yaml.org,2002:null":
+                    return self.construct_scalar(node)
+            return super().construct_object(node, deep)
+
     with open(path) as f:
-        doc = yaml.safe_load(f) or {}
-    out = []
-    for g in doc.get("groups", []):
-        for r in g.get("rules", []):
-            if "alert" in r:
-                out.append((g["name"], "alerting", r["alert"], str(r["expr"])))
-            elif "record" in r:
-                out.append((g["name"], "recording", r["record"], str(r["expr"])))
-    return out
+        return yaml.load(f, Loader=RuleLoader) or {}
 
 
-def loaded_rules():
+def duration_seconds(value):
+    # promtool has validated the ordered integer components, including unitless zero.
+    units_ms = {"y": 31_536_000_000, "w": 604_800_000, "d": 86_400_000, "h": 3_600_000,
+                "m": 60_000, "s": 1_000, "ms": 1}
+    parts = re.findall(r"([0-9]+)(ms|[ywdhms])", value or "0")
+    return sum(int(number) * units_ms[unit] for number, unit in parts) / 1000
+
+
+def rule_text_map(values):
+    return {key: value or "" for key, value in (values or {}).items() if key is not None}
+
+
+def file_rules(path):
+    for group in read_rule_file(path).get("groups") or []:
+        labels = rule_text_map(group.get("labels"))
+        for rule in group.get("rules") or []:
+            declared = {"query": rule["expr"], "labels": {**labels, **rule_text_map(rule.get("labels"))}}
+            if rule.get("alert"):
+                kind, name = "alerting", rule["alert"]
+                declared.update(duration=duration_seconds(rule.get("for")),
+                                keepFiringFor=duration_seconds(rule.get("keep_firing_for")),
+                                annotations=rule_text_map(rule.get("annotations")))
+            else:
+                kind, name = "recording", rule["record"]
+            yield (os.path.basename(path), group["name"], kind, name), declared
+
+
+def loaded_rules(checked_paths):
     found = {}
-    for g in api("/api/v1/rules")["groups"]:
+    for g in api("/api/v1/rules", {"exclude_alerts": "true"})["groups"]:
+        if os.path.normpath(g["file"]) not in checked_paths:
+            continue
         base = os.path.basename(g["file"])
         for r in g["rules"]:
             if r.get("type") in {"alerting", "recording"}:
@@ -116,32 +151,59 @@ def check_rules():
         print("\n문법 오류가 있어서 여기서 멈춤. 고친 뒤 다시 실행.")
         return 1
 
-    expected = [(os.path.basename(f), group, kind, name, expr)
-                for f in files for group, kind, name, expr in file_rules(f)]
-    if not any(kind == "alerting" for _, _, kind, _, _ in expected):
+    expected = defaultdict(list)
+    for path in files:
+        for key, rule in file_rules(path):
+            expected[key].append(rule)
+    if not any(kind == "alerting" for _, _, kind, _ in expected):
         print("\n알람 룰이 없음. rules에 alert 항목을 추가한 뒤 다시 실행.")
         return 1
     reload_prometheus()
 
     print("\n2) 로드 (Prometheus가 실제로 읽었나)")
-    expected_counts = Counter((base, group, kind, name) for base, group, kind, name, _ in expected)
+    checked_paths = {os.path.normpath(os.path.join(PROM_RULES_DIR, os.path.basename(f))) for f in files}
     deadline = time.monotonic() + 45
     while True:
-        found = loaded_rules()
+        found = loaded_rules(checked_paths)
         waiting = any(
-            len(found.get(key, ())) < count or any(r.get("health", "unknown") == "unknown" for r in found[key])
-            for key, count in expected_counts.items()
+            len(found.get(key, ())) < len(rules) or any(r.get("health", "unknown") == "unknown" for r in found[key])
+            for key, rules in expected.items()
         )
         if not waiting or time.monotonic() >= deadline:
             break
         time.sleep(3)
+
+    @cache
+    def format_query(expr):
+        return api("/api/v1/format_query", {"query": expr})
+
+    def settings(rule, kind):
+        fields = {"expr": format_query(rule["query"]), "labels": rule.get("labels") or {}}
+        if kind == "alerting":
+            # The API returns float seconds; rule files specify at most millisecond precision.
+            fields.update(for_seconds=round(float(rule["duration"]), 3),
+                          keep_firing_for_seconds=round(float(rule["keepFiringFor"]), 3),
+                          annotations=rule.get("annotations") or {})
+        return json.dumps(fields, ensure_ascii=False, sort_keys=True)
+
     load_ok = True
-    for (base, group, kind, name), count in expected_counts.items():
+    for key in sorted(expected.keys() | found.keys()):
+        base, group, kind, name = key
         title = f"record {name}" if kind == "recording" else name
-        matches = found.get((base, group, kind, name), ())
-        if len(matches) != count:
+        matches = found.get(key, ())
+        declared = expected.get(key, ())
+        count = len(declared)
+        wanted = Counter(settings(rule, kind) for rule in declared)
+        loaded = Counter(settings(rule, kind) for rule in matches)
+        if wanted != loaded:
             load_ok = False
-            print(f"   실패  {title} ({base}, {group}): 파일에 {count}개, Prometheus에 {len(matches)}개")
+            detail = "로드된 룰 설정이 파일과 다름"
+            if len(matches) != count:
+                detail = f"파일에 {count}개, Prometheus에 {len(matches)}개"
+            print(f"   실패  {title} ({base}, {group}): {detail}")
+            for source, difference in (("파일에만", wanted - loaded), ("Prometheus에만", loaded - wanted)):
+                for definition, copies in difference.items():
+                    print(f"         {source} {copies}개  {definition}")
         for rule in matches:
             label = title
             if count > 1 or len(matches) > 1:
@@ -150,21 +212,22 @@ def check_rules():
                 load_ok = False
                 print(f"   실패  {label}: {rule.get('health')} {rule.get('lastError', '')}")
             else:
-                print(f"   통과  {label}")
+                print(f"   평가 정상  {label}")
 
     print("\n3) 지표 존재 (룰이 이름으로 지정한 지표가 실제로 있나)")
     known = set(api("/api/v1/label/__name__/values"))
     metric_ok = True
-    for _, _, kind, name, expr in expected:
+    for (_, _, kind, name), rules in expected.items():
         title = f"record {name}" if kind == "recording" else name
-        parsed = api("/api/v1/parse_query", {"query": expr})
-        names = set(metric_names(parsed))
-        missing = sorted(n for n in names if n not in known)
-        if missing:
-            metric_ok = False
-            print(f"   실패  {title}: 없는 지표 {', '.join(missing)}")
-        else:
-            print(f"   통과  {title}: {', '.join(sorted(names)) or '고정 지표명 없음'}")
+        for rule in rules:
+            parsed = api("/api/v1/parse_query", {"query": rule["query"]})
+            names = set(metric_names(parsed))
+            missing = sorted(n for n in names if n not in known)
+            if missing:
+                metric_ok = False
+                print(f"   실패  {title}: 없는 지표 {', '.join(missing)}")
+            else:
+                print(f"   통과  {title}: {', '.join(sorted(names)) or '고정 지표명 없음'}")
 
     ok = load_ok and metric_ok
     print("\n결과:", "모두 통과" if ok else "실패 항목 있음")
