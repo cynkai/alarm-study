@@ -21,6 +21,7 @@ RULES_DIR = "/rules"
 LOG = "/state/fault.log"
 KST = timezone(timedelta(hours=9))
 STEP = 5
+MAX_POINTS_PER_QUERY = 11_000
 BASELINE_SECONDS = 600
 SCRAPE_INTERVAL = 15  # prometheus/prometheus.yml
 ALERT_SERIES_LABELS = {"__name__", "alertname", "alertstate"}
@@ -177,6 +178,16 @@ def episodes(times):
         else:
             out.append([t, t])
     return [(a, b + STEP) for a, b in out]
+
+
+def alert_history(start: float, end: float):
+    """Page the inclusive Prometheus range on one continuous evaluation grid."""
+    while start <= end:
+        page_end = min(end, start + (MAX_POINTS_PER_QUERY - 1) * STEP)
+        yield from api("/api/v1/query_range", {
+            "query": "ALERTS", "start": start, "end": page_end, "step": STEP,
+        })["result"]
+        start += MAX_POINTS_PER_QUERY * STEP
 
 
 @dataclass(frozen=True, slots=True)
@@ -943,12 +954,7 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
-    series = api("/api/v1/query_range", {
-        "query": "ALERTS",
-        "start": baseline_start,
-        "end": observed_end,
-        "step": STEP,
-    })["result"]
+    series = alert_history(baseline_start, observed_end)
     try:
         alerts = summarize_rules(snapshot or [], series, fault_on, observed_end, affected, tuple(first_gaps))
     except RuleAttributionError as error:
