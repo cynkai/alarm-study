@@ -11,6 +11,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from typing import Literal
 
 if os.name == "posix":
@@ -843,6 +844,25 @@ def print_alert(alert, fault_on, total):
         print(f"      장애 전 10분 동안 Pending {before}회 관측")
 
 
+def appended_rule_settings(run_id, offset):
+    settings = []
+    with open(LOG) as log:
+        if os.name == "posix":
+            fcntl.flock(log, fcntl.LOCK_SH)
+        log.seek(offset)
+        for line in log:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if event.get("run_id") != run_id:
+                continue
+            if event["event"] in {"off", "stopped", "replaced"}:
+                break
+            if event["event"] in {"rule_snapshot", "rule_dependencies"}:
+                settings.append(event)
+    return settings
+
+
 def result(as_json: bool = False, run_id: str | None = None) -> int:
     error_output = sys.stderr if as_json else sys.stdout
     if not os.path.exists(LOG):
@@ -861,8 +881,10 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
                 if run_id is None or event.get("run_id") == run_id:
                     armed = event
                     recent.clear()
-            elif armed is not None and event.get("run_id") == armed.get("run_id"):
+            elif (armed is not None and event.get("run_id") == armed.get("run_id")
+                  and event["event"] in {"on", "off", "stopped", "replaced", "rule_snapshot", "rule_dependencies"}):
                 recent.append(event)
+        journal_offset = f.tell()
         now = time.time()
     if armed is None:
         message = "예약된 장애가 없음" if run_id is None else f"실행 기록을 찾을 수 없음: {run_id}"
@@ -890,26 +912,6 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
     fault_on = on["ts"]
     ended = [e["ts"] for e in recent if e["event"] in {"off", "stopped", "replaced"} and e["ts"] >= fault_on]
     fault_end = min(armed["end"], *ended) if ended else armed["end"]
-    snapshot = None
-    epochs = {}
-    if selected_id:
-        # Journal order resolves captures and lifecycle transitions within the same millisecond.
-        for event in transitions:
-            if event["event"] in {"off", "stopped", "replaced"}:
-                break
-            if event["event"] not in {"rule_snapshot", "rule_dependencies"} or event["ts"] >= armed["end"]:
-                continue
-            if event["event"] == "rule_snapshot" and snapshot is None:
-                snapshot = event["rules"]
-            elif event["event"] != "rule_dependencies" or snapshot is None:
-                continue
-            epoch = event.get("reload_ts")
-            if epoch is not None and epoch not in epochs:
-                graph = {}
-                for rule in event["rules"]:
-                    key = alert_identity(rule)
-                    graph[key] = None if key in graph else rule
-                epochs[epoch] = graph
     observed_end = min(now, fault_end)
     total = observed_end - fault_on
     if total <= 0:
@@ -945,6 +947,29 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         return 1
 
     rule_gaps = rule_evaluation_gaps(baseline_start, observed_end, selected_id)
+    snapshot = None
+    epochs = {}
+    if selected_id:
+        # A snapshot or dependency graph can be saved while waiting for the closing scrapes.
+        if in_progress:
+            transitions = chain(transitions, appended_rule_settings(selected_id, journal_offset))
+        # Journal order resolves captures and lifecycle transitions within the same millisecond.
+        for event in transitions:
+            if event["event"] in {"off", "stopped", "replaced"}:
+                break
+            if event["event"] not in {"rule_snapshot", "rule_dependencies"} or event["ts"] >= armed["end"]:
+                continue
+            if event["event"] == "rule_snapshot" and snapshot is None:
+                snapshot = event["rules"]
+            elif event["event"] != "rule_dependencies" or snapshot is None:
+                continue
+            epoch = event.get("reload_ts")
+            if epoch is not None and epoch not in epochs:
+                graph = {}
+                for rule in event["rules"]:
+                    key = alert_identity(rule)
+                    graph[key] = None if key in graph else rule
+                epochs[epoch] = graph
     first_gaps = first_group_gaps(rule_gaps)
     global_gaps = [gap for gap in first_gaps if gap.group is None]
     affected = alert_evaluation_gaps(snapshot or [], epochs, rule_gaps)

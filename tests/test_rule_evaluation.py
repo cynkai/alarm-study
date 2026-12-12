@@ -222,7 +222,8 @@ def alert_samples(name, state, ticks, **labels):
 
 
 class ScopedResultTests(unittest.TestCase):
-    def result(self, rules, failures, series=None, *, now=1200, as_json=True, reloads=(), journal=(), receipts=()):
+    def result(self, rules, failures, series=None, *, now=1200, as_json=True, reloads=(), journal=(), receipts=(),
+               during_wait=(), run_id="chosen"):
         events = [
             {"event": "armed", "run_id": "chosen", "start": 1000, "end": 1060},
             {"event": "on", "run_id": "chosen", "ts": 1000},
@@ -260,17 +261,66 @@ class ScopedResultTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory, "fault.log")
             log.write_text("\n".join(map(json.dumps, events)))
+
+            def close_scrape(_):
+                self.assertEqual(clock.return_value, now, "Expected the next self-scrape to close the window")
+                with log.open("a") as history:
+                    for event in during_wait:
+                        history.write("\n" + json.dumps(event))
+                clock.return_value = now + 15
+
             with (
                 patch.object(check, "LOG", log),
-                patch.object(check.time, "time", return_value=now),
+                patch.object(check.time, "time", return_value=now) as clock,
+                patch.object(check.time, "sleep", side_effect=close_scrape),
                 patch.object(check, "first_prometheus_gap", return_value=None),
                 patch.object(check, "first_workload_gap", return_value=None),
                 patch.object(check, "api", side_effect=api),
                 redirect_stdout(io.StringIO()) as output,
                 redirect_stderr(io.StringIO()) as errors,
             ):
-                code = check.result(run_id="chosen", as_json=as_json)
+                code = check.result(run_id=run_id, as_json=as_json)
         return code, output.getvalue(), errors.getvalue()
+
+    def test_closing_scrape_includes_late_graph_effective_before_frozen_cutoff(self):
+        orders, control = checkout_rule("orders"), checkout_rule("control")
+        rewired = [checkout_rule("orders", RECORD), control]
+        samples = [alert_samples("CheckoutFailure", "firing", [1005], **control["labels"])]
+        late = [
+            {"event": "rule_dependencies", "run_id": "chosen", "ts": 1010.5, "reload_ts": 1009, "rules": rewired},
+            {"event": "rule_dependencies", "run_id": "chosen", "ts": 1014, "reload_ts": 1012,
+             "rules": [orders, checkout_rule("control", RECORD)]},
+        ]
+        code, output, _ = self.result([orders, control], {RECORD: 1009}, samples, now=1010,
+                                      reloads=(1009, 1012), during_wait=late)
+        self.assertEqual(code, 1)
+        report = json.loads(output)
+        self.assertEqual(report["observed_end_ts"], 1010)
+        rows = {r["labels"]["source"]: r for r in report["alerts"]}
+        self.assertEqual(rows["orders"]["evaluation_status"], "withheld")
+        self.assertNotIn("new_firing_count", rows["orders"])
+        self.assertEqual((rows["control"]["new_firing_count"], rows["control"]["firing_seconds"]), (1, 5))
+
+    def test_latest_run_keeps_its_late_activation_snapshot_across_replacement_while_waiting(self):
+        original = {**checkout_rule("orders"), "duration": 45}
+        late = [
+            {"event": "rule_snapshot", "run_id": "chosen", "ts": 1010.5, "reload_ts": 200, "rules": [original]},
+            {"event": "replaced", "run_id": "chosen", "ts": 1011},
+            {"event": "armed", "run_id": "next", "start": 1011, "end": 1100},
+            {"event": "on", "run_id": "next", "ts": 1011},
+            {"event": "rule_snapshot", "run_id": "next", "ts": 1012, "reload_ts": 1011, "rules": []},
+        ]
+        code, output, _ = self.result(None, {}, [], now=1010, during_wait=late, run_id=None)
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertEqual((report["run_id"], report["status"], report["observed_end_ts"]), ("chosen", "in_progress", 1010))
+        self.assertEqual(report["rule_snapshot_status"], "captured")
+        self.assertEqual([r["configured_for_seconds"] for r in report["alerts"]], [45])
+        # A delayed event after the original run's terminal record cannot supply its snapshot.
+        code, output, _ = self.result(None, {}, [], now=1010, during_wait=[*late[1:], late[0]], run_id=None)
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertEqual((report["rule_snapshot_status"], report["alerts"]), ("unavailable", []))
 
     def test_one_failed_record_in_shared_group_preserves_other_record_consumers(self):
         def consumer(source):
