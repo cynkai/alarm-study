@@ -218,6 +218,23 @@ class ResultTests(unittest.TestCase):
                             self.assertEqual(output, "")
                         self.assertFalse(any(c.args[0] == "/api/v1/query_range" for c in calls))
 
+    def test_replacement_app_cannot_certify_a_quiet_historical_result(self):
+        events = [{"event": "armed", "run_id": "run", "start": 1000, "end": 1045},
+                  {"event": "on", "run_id": "run", "ts": 1000},
+                  snapshot("run", 1001, [recorded_rule("AppErrorRateHigh", 300)])]
+        app = app_scrapes(400, 1030)
+        replacement = app_scrapes(1075, 1075)
+        for row in replacement["result"]:
+            row["metric"]["instance"] = "replacement:8000"
+        app["result"].extend(replacement["result"])
+        with redirect_stderr(io.StringIO()) as errors:
+            code, output, calls = self.run_result(
+                events, 1200, self.quiet_rule_api(app, 1075), as_json=True, run_id="run",
+            )
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("집계 종료 시각", errors.getvalue())
+        self.assertFalse(any(c.args[0] == "/api/v1/query_range" for c in calls))
+
     def test_post_run_app_restart_and_silence_preserve_quiet_historical_verdict(self):
         events = [{"event": "armed", "run_id": "run", "start": 1000, "end": 1045},
                   {"event": "on", "run_id": "run", "ts": 1000},
