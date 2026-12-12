@@ -6,6 +6,7 @@ import os
 import random
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from functools import cache
@@ -223,9 +224,15 @@ def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
         if reload_ts > cutoff:
             raise ValueError("configuration changed during snapshot")
         return reload_ts, [alert for alert, _, _ in alerts]
-    except (OSError, HTTPException, KeyError, TypeError, ValueError, OverflowError) as error:
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
         app.logger.warning("알람 룰 설정을 확인하지 못함: %s", error)
         return None
+
+
+def retryable_prometheus_error(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 429) or 500 <= error.code < 600
+    return True  # Connection, timeout or incomplete HTTP response.
 
 
 def save_rule_snapshot(run_id: str, activated_at: float, event: str, snapshot: tuple[float, list[dict]]) -> bool:
@@ -246,11 +253,14 @@ def save_rule_event(run_id: str, activated_at: float, details: dict) -> bool:
             if (not activated_at <= captured_at <= time.time() < state["end"]
                     or cached_event(log, state, run_id, size) != "on"):
                 return False
-            if details["event"] == "rule_dependencies":
-                last = latest_rule_snapshot(log, run_id)
-                if last is None:
+            if details["event"] in {"rule_snapshot", "rule_dependencies"}:
+                _, last = activation_and_latest_snapshot(log, run_id)
+                if details["event"] == "rule_snapshot":
+                    if last is not None:
+                        return True  # A concurrent worker already saved the activation settings.
+                elif last is None or last.get("reload_ts") is None:
                     return False
-                if last["reload_ts"] >= details["reload_ts"]:
+                elif last["reload_ts"] >= details["reload_ts"]:
                     return True  # Another payments worker already recorded this or a newer epoch.
             record = {"run_id": run_id, "ts": captured_at, **details}
             line = (json.dumps(record) + "\n").encode()
@@ -281,11 +291,11 @@ def watch_rule_dependencies(run_id: str, activated_at: float, previous_reload: f
             return
         try:
             current = last_successful_reload()
+            if current == previous_reload:
+                continue
+            snapshot = rule_snapshot(current)
         except (OSError, HTTPException, ValueError):
             continue
-        if current == previous_reload:
-            continue
-        snapshot = rule_snapshot(current)
         if snapshot is None or snapshot[0] != current:
             continue  # Retry the current epoch; never associate rules from a racing reload.
         if not save_rule_snapshot(run_id, activated_at, "rule_dependencies", snapshot):
@@ -311,29 +321,53 @@ def watch_rule_failures(run_id: str, activated_at: float) -> None:
 
 
 def record_rule_snapshot(run_id: str, activated_at: float) -> None:
-    snapshot = rule_snapshot(activated_at)
-    if snapshot is not None and save_rule_snapshot(run_id, activated_at, "rule_snapshot", snapshot):
-        watch_rule_dependencies(run_id, activated_at, snapshot[0])
+    while True:
+        state = load_state()
+        if not state or state.get("run_id") != run_id or time.time() >= state["end"]:
+            return
+        try:
+            snapshot = rule_snapshot(activated_at)
+        except (OSError, HTTPException) as error:
+            app.logger.warning("알람 룰 설정을 확인하지 못함: %s", error)
+            if not retryable_prometheus_error(error):
+                return
+            time.sleep(RELOAD_POLL_SECONDS)
+            continue
+        if snapshot is not None and save_rule_snapshot(run_id, activated_at, "rule_snapshot", snapshot):
+            watch_rule_dependencies(run_id, activated_at, snapshot[0])
+        return
 
 
-def latest_rule_snapshot(log, run_id):
+def activation_and_latest_snapshot(log, run_id):
     log.seek(0)
+    scheduled_start = -math.inf
+    activated_at = None
     latest = None
     for line in log:
-        if line.strip():
-            record = json.loads(line)
-            if (record.get("run_id") == run_id and record["event"] in {"rule_snapshot", "rule_dependencies"}
-                    and record.get("reload_ts") is not None):
-                latest = record
-    return latest
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if record.get("run_id") != run_id:
+            continue
+        if record["event"] == "armed":
+            scheduled_start = record["start"]
+        elif record["event"] == "on" and activated_at is None:
+            # Old journals rounded ts to milliseconds. Only use a cutoff known to precede activation.
+            activated_at = record.get("activated_at", max(scheduled_start, record["ts"] - 0.001))
+        elif record["event"] in {"rule_snapshot", "rule_dependencies"}:
+            latest = record
+    return activated_at, latest
 
 
 def resume_rule_watch(run_id: str, now: float) -> None:
     with open(LOG, "rb") as log:
         fcntl.flock(log, fcntl.LOCK_SH)
-        last = latest_rule_snapshot(log, run_id)
+        activated_at, last = activation_and_latest_snapshot(log, run_id)
     if last is not None:
-        watch_rule_dependencies(run_id, now, last["reload_ts"])
+        if last.get("reload_ts") is not None:
+            watch_rule_dependencies(run_id, now, last["reload_ts"])
+    elif activated_at is not None:
+        record_rule_snapshot(run_id, activated_at)
 
 
 def cached_event(log, state, identity, size):
@@ -358,7 +392,7 @@ def active_parts():
         on = s["start"] <= now < s["end"] and previous not in {"off", "stopped", "replaced"}
         event = None
         if on and previous is None:
-            event = {"event": "on", "late_by_s": round(now - s["start"], 1)}
+            event = {"event": "on", "late_by_s": round(now - s["start"], 1), "activated_at": now}
         elif now >= s["end"] and previous == "on":
             event = {"event": "off"}
         if event is not None:
@@ -377,6 +411,9 @@ def active_parts():
         try:
             Thread(target=worker, args=(s["run_id"], now), daemon=True).start()
         except RuntimeError as error:
+            with _lock:
+                if _watched_run == s["run_id"]:
+                    _watched_run = None
             app.logger.warning("알람 룰 기록을 시작하지 못함: %s", error)
     return s["parts"] if on else []
 

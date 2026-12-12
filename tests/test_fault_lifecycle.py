@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import call, patch
+from urllib.error import HTTPError
 
 from fault import fault
 
@@ -326,31 +327,161 @@ class PaymentsLifecycleTests(LifecycleFixture):
         self.assertFalse(payments.save_rule_snapshot(run, 1000, "rule_dependencies", (1009, [])))
         self.assertEqual(self.transitions().count(("rule_dependencies", run)), 1)
 
-    def test_failed_capture_does_not_change_fault_or_get_retried(self) -> None:
+    def test_transient_capture_failure_retries_in_background_until_recovery(self) -> None:
+        self.rules["data"]["groups"] = [{"name": "shop", "file": "shop.yml", "rules": [
+            {"type": "alerting", "name": "Quiet", "duration": 37}]}]
+        for failed_path in ("/api/v1/rules", "/metrics"):
+            with self.subTest(failed_path=failed_path):
+                def unavailable(url, timeout):
+                    if urllib.parse.urlsplit(url).path == failed_path:
+                        raise HTTPError(url, 503, "unavailable", {}, None)
+                    return self.prometheus_response(url, timeout)
+
+                def recover(seconds):
+                    self.assertGreater(seconds, 0)
+                    self.clock.return_value += seconds
+                    self.assertTrue(payments.active_parts())
+                    self.rules_api.side_effect = self.prometheus_response
+
+                self.threads.reset_mock()
+                self.rules_api.side_effect = unavailable
+                run = self.start()
+                activated_at = self.clock.return_value
+                self.assertTrue(payments.active_parts())
+                with patch.object(payments.time, "sleep", side_effect=recover), self.assertLogs(payments.app.logger):
+                    self.run_worker()
+                self.threads.assert_called_once()
+                self.assertEqual([event for event, rid in self.transitions() if rid == run],
+                                 ["armed", "on", "rule_snapshot"])
+                saved = json.loads(self.log.read_text().splitlines()[-1])
+                rule, = saved["rules"]
+                self.assertEqual((saved["reload_ts"], rule["name"], rule["duration"]), (900, "Quiet", 37))
+                self.watch_mock.assert_called_with(run, activated_at, 900)
+
+    def test_retry_stops_with_the_selected_run(self) -> None:
+        for action in ("stop", "replace", "expire"):
+            with self.subTest(action=action):
+                run = self.start()
+                self.assertTrue(payments.active_parts())
+                self.rules_api.reset_mock()
+                self.rules_api.side_effect = TimeoutError("timeout")
+
+                def close_run(seconds):
+                    self.clock.return_value += seconds
+                    if action == "stop":
+                        fault.stop()
+                    elif action == "replace":
+                        self.start()
+                    else:
+                        self.clock.return_value = json.loads(self.state.read_text())["end"]
+                    self.rules_api.side_effect = self.prometheus_response
+
+                with patch.object(payments.time, "sleep", side_effect=close_run) as wait, self.assertLogs(payments.app.logger):
+                    self.run_worker()
+                wait.assert_called_once()
+                self.rules_api.assert_called_once()
+                self.assertNotIn(("rule_snapshot", run), self.transitions())
+        self.watch_mock.assert_not_called()
+
+    def test_retry_rejects_a_reload_after_activation_in_the_same_millisecond(self) -> None:
+        self.clock.return_value = 1000.12355
+        run = self.start()
+        payments.active_parts()
         self.rules_api.side_effect = TimeoutError("timeout")
+
+        def reload_and_recover(seconds):
+            self.clock.return_value += seconds
+            self.metrics = self.metrics.replace(b"900", b"1000.12359")
+            self.rules_api.side_effect = self.prometheus_response
+
+        with patch.object(payments.time, "sleep", side_effect=reload_and_recover) as wait, self.assertLogs(payments.app.logger):
+            self.run_worker()
+        wait.assert_called_once()
+        self.assertNotIn(("rule_snapshot", run), self.transitions())
+        self.watch_mock.assert_not_called()
+
+    def test_restart_before_initial_capture_uses_the_original_activation_cutoff(self) -> None:
+        for legacy, epoch, captured in (
+            (False, b"1000.12351", True), (False, b"1000.12359", False),
+            (True, b"1000.12", True), (True, b"1000.12359", False),
+        ):
+            with self.subTest(legacy=legacy, epoch=epoch):
+                self.clock.return_value = 1000
+                run = self.start()
+                self.clock.return_value = 1000.12355
+                self.assertTrue(payments.active_parts())
+                if legacy:
+                    records = [json.loads(line) for line in self.log.read_text().splitlines()]
+                    records[-1].pop("activated_at", None)  # Older on events contain only rounded ts.
+                    self.log.write_text("".join(json.dumps(r) + "\n" for r in records))
+                payments._watched_run = payments._observation = None
+                self.clock.return_value = 1010
+                self.metrics = (b"prometheus_config_last_reload_success_timestamp_seconds " + epoch
+                                + b"\nprometheus_config_last_reload_successful 1\n")
+                self.assertTrue(payments.active_parts())
+                if captured:
+                    self.run_worker()
+                else:
+                    with self.assertLogs(payments.app.logger):
+                        self.run_worker()
+                self.assertEqual(self.transitions().count(("on", run)), 1)
+                self.assertEqual(self.transitions().count(("rule_snapshot", run)), int(captured))
+
+    def test_two_workers_capturing_the_same_activation_write_one_snapshot(self) -> None:
         run = self.start()
         self.assertTrue(payments.active_parts())
-        with self.assertLogs(payments.app.logger, level="WARNING"):
-            self.run_worker()
-        self.rules_api.side_effect = self.prometheus_response
-        payments._observation = None
+        initial = self.threads.call_args.kwargs
+        payments._watched_run = payments._observation = None
+        self.clock.return_value = 1010
         self.assertTrue(payments.active_parts())
-        self.assertEqual(self.transitions(), [("armed", run), ("on", run)])
-        self.threads.assert_called_once()
-        self.rules_api.assert_called_once()
-        self.start()
-        self.assertTrue(payments.active_parts())
-        self.run_worker()
-        self.assertEqual(json.loads(self.log.read_text().splitlines()[-1])["rules"], [])
+        resumed = self.threads.call_args.kwargs
+        both_reading = threading.Barrier(2, timeout=3)
 
-    def test_worker_can_fail_to_start_without_affecting_fault(self) -> None:
-        self.threads.return_value.start.side_effect = RuntimeError("can't start new thread")
+        def concurrent_response(url, timeout):
+            if "/api/v1/rules?" in url:
+                both_reading.wait()
+            return self.prometheus_response(url, timeout)
+
+        self.rules_api.side_effect = concurrent_response
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            jobs = [workers.submit(job["target"], *job["args"]) for job in (initial, resumed)]
+            for job in jobs:
+                job.result(timeout=5)
+        self.assertEqual(self.transitions(), [("armed", run), ("on", run), ("rule_snapshot", run)])
+
+    def test_existing_snapshot_without_reload_timestamp_is_preserved(self) -> None:
+        run = self.start()
+        payments.active_parts()
+        legacy = {"event": "rule_snapshot", "run_id": run, "ts": 1000, "rules": []}
+        with self.log.open("a") as log:
+            log.write(json.dumps(legacy) + "\n")
+        original = self.log.read_bytes()
+        self.clock.return_value = 1005
+        payments.resume_rule_watch(run, 1005)
+        self.rules_api.assert_not_called()
+        self.watch_mock.assert_not_called()
+        self.assertTrue(payments.save_rule_snapshot(run, 1000, "rule_snapshot", (900, [])))
+        self.assertFalse(payments.save_rule_snapshot(run, 1000, "rule_dependencies", (1001, [])))
+        self.assertEqual(self.log.read_bytes(), original)
+
+    def test_permanent_http_error_leaves_snapshot_unavailable_without_retry(self) -> None:
+        self.rules_api.side_effect = HTTPError(payments.PROM, 404, "missing", {}, None)
+        run = self.start()
+        payments.active_parts()
+        with patch.object(payments.time, "sleep", side_effect=AssertionError("retried 404")), self.assertLogs(payments.app.logger):
+            self.run_worker()
+        self.rules_api.assert_called_once()
+        self.assertNotIn(("rule_snapshot", run), self.transitions())
+
+    def test_worker_start_failure_allows_next_request_to_resume_capture(self) -> None:
+        self.threads.return_value.start.side_effect = [RuntimeError("can't start new thread"), None]
         run = self.start()
         with self.assertLogs(payments.app.logger, level="WARNING"):
             self.assertTrue(payments.active_parts())
         self.assertTrue(payments.active_parts())
-        self.assertEqual(self.transitions(), [("armed", run), ("on", run)])
-        self.threads.assert_called_once()
+        self.assertEqual(self.threads.call_count, 2)
+        self.run_worker()
+        self.assertEqual(self.transitions(), [("armed", run), ("on", run), ("rule_snapshot", run)])
 
     def test_incomplete_snapshot_write_preserves_readable_run_history(self) -> None:
         class ShortWrite(io.FileIO):
