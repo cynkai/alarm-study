@@ -7,7 +7,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -452,13 +452,39 @@ class FailureRound:
 @dataclass
 class CounterHistory:
     rounds: list[FailureRound] = field(default_factory=list)
+    latest_ends: list[float] = field(default_factory=list)
+    conflicts: set[FailureRound] = field(default_factory=set)
     # New reload timestamp -> (previous reload timestamp, unchanged counter).
     bridges: dict[float, set[tuple[float, int]]] = field(default_factory=lambda: defaultdict(set))
 
-    def between(self, lower, upper):
-        first = bisect_right(self.rounds, lower, key=lambda r: r.start)
+    def index_rounds(self):
+        self.rounds = sorted(set(self.rounds), key=lambda r: (r.start, r.end))
+        self.latest_ends.clear()
+        self.conflicts.clear()
+        latest = None
+        for record in self.rounds:
+            # One group cannot run two iterations at once, even if their ordinals agree with the scrapes.
+            if latest is not None and record.start < latest.end:
+                self.conflicts.update((latest, record))
+            if latest is None or record.end > latest.end:
+                latest = record
+            self.latest_ends.append(latest.end)
+
+    def candidates(self, group, previous, current, lower, upper):
+        """Intersect round times, then exclude ordinals proven to belong to a neighboring scrape."""
+        first = bisect_left(self.latest_ends, lower)
         stop = bisect_right(self.rounds, upper, lo=first, key=lambda r: r.start)
-        return self.rounds[first:stop]
+        for record in self.rounds[first:stop]:
+            if record.end < lower:
+                continue
+            if (record.start <= lower and record.reload_ts == previous.reload_ts
+                    and previous.process_start == current.process_start
+                    and record.last <= previous.failures.get(group, math.nan)):
+                continue
+            if (record.end > upper and record.reload_ts == current.reload_ts
+                    and record.first > current.failures.get(group, math.nan)):
+                continue
+            yield record
 
     def ordinal_ranges(self, previous, current, before, after):
         # The same group key may have been deleted and recreated with reused ordinals.
@@ -507,7 +533,7 @@ def run_rule_evidence(run_id):
                         and 0 < process <= previous < epoch <= event["ts"] and type(count) is int and count >= 0):
                     histories[event["group"], process].bridges[epoch].add((previous, count))
     for history in histories.values():
-        history.rounds = sorted(set(history.rounds), key=lambda r: r.start)
+        history.index_rounds()
     return histories
 
 
@@ -517,15 +543,19 @@ def failing_rules(history, records, group, previous, current, lower, upper, star
         return None
     if not previous.reload_ts or not current.reload_ts:
         return None
-    count = previous.failures.get(group)
-    if count is None:
+    before = previous.failures.get(group)
+    if before is None:
         return None
-    limits = history.ordinal_ranges(previous.reload_ts, current.reload_ts, count, current.failures[group])
+    after = current.failures[group]
+    limits = history.ordinal_ranges(previous.reload_ts, current.reload_ts, before, after)
+    count = before
     names = set()
     for record in records:
+        crosses_scrape = record.start <= lower or record.end > upper
+        if record in history.conflicts or (crosses_scrape and previous.reload_ts != current.reload_ts):
+            return None
         bounds = limits.get(record.reload_ts)
         if (not bounds or not bounds[0] < record.first <= record.last <= bounds[1] or record.first != count + 1
-                or not record.start <= record.end <= upper
                 or not previous.reload_ts <= record.reload_ts <= min(current.reload_ts, record.start)
                 or (record.reload_ts != previous.reload_ts and record.reload_ts <= lower)
                 or (current.reload_ts <= record.start and record.reload_ts != current.reload_ts)):
@@ -533,7 +563,7 @@ def failing_rules(history, records, group, previous, current, lower, upper, star
         if record.start < end and record.end >= start:
             names.update(record.rules)
         count = record.last
-    return names if count == current.failures[group] else None
+    return names if count == after else None
 
 
 def target_rule_gaps(scrapes: dict[float, RuleScrape], start: float, end: float, evidence):
@@ -573,7 +603,7 @@ def target_rule_gaps(scrapes: dict[float, RuleScrape], start: float, end: float,
             value = sample.failures.get(group, math.nan)
             prior = previous.failures.get(group, math.nan) if group in known_groups else 0
             history = evidence.get((group, sample.process_start))
-            records = history.between(previous_ts, ts) if history else ()
+            records = history.candidates(group, previous, sample, previous_ts, ts) if history else ()
             if not all(math.isfinite(v) and v >= 0 for v in (size, value, prior)) or value < prior:
                 last_issue[group, None] = ObservationGap(max(start, previous_ts), "rule_coverage", group)
             elif ts != leading and value > prior:
@@ -583,7 +613,7 @@ def target_rule_gaps(scrapes: dict[float, RuleScrape], start: float, end: float,
                 for name in owners:
                     last_issue[group, name] = ObservationGap(previous_ts, "rule_failure", group, ts, rule=name)
             elif previous.reload_ts != sample.reload_ts and any(
-                    r.start < end and start <= r.end <= ts for r in records):
+                    r.start < end and r.end >= start for r in records):
                 # A reset across a reload can mask a witnessed failure even on a flat raw counter.
                 last_issue[group, None] = ObservationGap(max(start, previous_ts), "rule_coverage", group)
         # A later range or offset selector can still read the earlier missing samples.
