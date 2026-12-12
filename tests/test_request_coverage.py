@@ -14,7 +14,33 @@ def traffic_gap(start, end, times, *counters):
     return check.first_request_gap(series, start, end)
 
 
+def replica(zone, times, counts):
+    return [
+        samples("up", [(ts, 1) for ts in times], instance="app:8000", zone=zone),
+        samples("http_requests_total", list(zip(times, counts)), instance="app:8000", zone=zone,
+                endpoint="/checkout", method="POST", status="200"),
+    ]
+
+
 class RequestCoverageTests(unittest.TestCase):
+    def test_busy_replica_keeps_traffic_active_but_cannot_hide_a_peer_reset(self):
+        east = replica("east", [85, 100, 115, 130], [7, 7, 7, 7])
+        west = replica("west", [90, 105, 120, 135], [1, 2, 3, 4])
+        self.assertIsNone(check.first_request_gap(east + west, 92, 125))
+        reset = replica("east", [85, 100, 115, 130], [7, 7, 1, 2])
+        self.assertEqual(check.first_request_gap(west + reset, 92, 125),
+                         check.ObservationGap(115, "traffic_unknown"))
+
+    def test_replica_silence_requires_fifteen_seconds_of_shared_flat_counters(self):
+        east = replica("east", [85, 100, 115, 130], [1, 2, 2, 2])
+        west = replica("west", [90, 105, 120, 135], [1, 2, 2, 3])
+        # East is idle from 100 to 130, west only from 105 to 120.
+        self.assertIsNone(check.first_request_gap(east + west, 92, 119.999))
+        self.assertEqual(check.first_request_gap(east + west, 92, 120),
+                         check.ObservationGap(105, "traffic_silent"))
+        self.assertEqual(check.first_request_gap(west + east, 92, 130),
+                         check.ObservationGap(105, "traffic_silent"))
+
     def test_resumed_traffic_does_not_hide_internal_pause(self):
         times = [85, 100, 115, 130, 145]
         busy = list(zip(times, [5, 12, 12, 20, 26]))

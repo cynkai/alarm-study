@@ -359,20 +359,33 @@ def raw_app_series(series, name):
             if row["metric"].get("job") == "app" and row["metric"].get("__name__") == name]
 
 
+def app_target(row):
+    labels = row["metric"].copy()
+    if labels.pop("__name__") == "http_requests_total":
+        for name in ("endpoint", "method", "status"):
+            # Prometheus prefixes the application's label on a target label collision.
+            while f"exported_{name}" in labels:
+                name = f"exported_{name}"
+            labels.pop(name, None)
+    return frozenset(labels.items())
+
+
+def app_up_by_target(series, end):
+    """Ignore targets that first appeared at or after the observation cutoff."""
+    return {app_target(row): row["values"] for row in raw_app_series(series, "up")
+            if any(float(ts) < end for ts, _ in row["values"])}
+
+
 def first_app_gap(series, start: float, end: float) -> ObservationGap | None:
     """Compare each app target's raw up and process samples over [start, end)."""
-    def target(row):
-        return frozenset((k, v) for k, v in row["metric"].items() if k != "__name__")
-
-    processes = {target(row): row["values"] for row in raw_app_series(series, "process_start_time_seconds")}
+    targets = app_up_by_target(series, end)
+    if not targets:
+        return ObservationGap(start, "app_coverage")
+    processes = {app_target(row): row["values"] for row in raw_app_series(series, "process_start_time_seconds")}
     gaps = []
-    observed_target = False
-    for row in raw_app_series(series, "up"):
-        up = sorted((float(ts), float(value)) for ts, value in row["values"] if float(ts) < end)
-        if not up:
-            continue
-        observed_target = True
-        epochs = sorted((float(ts), float(value)) for ts, value in processes.get(target(row), ()))
+    for target, values in targets.items():
+        up = sorted((float(ts), float(value)) for ts, value in values if float(ts) < end)
+        epochs = sorted((float(ts), float(value)) for ts, value in processes.get(target, ()))
         # Process evidence may be scraped after the window, even for a restart inside it.
         valid_epochs = [(ts, value) for ts, value in epochs if math.isfinite(value) and value > 0]
         restart = first_process_restart(valid_epochs, start, end)
@@ -383,32 +396,17 @@ def first_app_gap(series, start: float, end: float) -> ObservationGap | None:
             gap = first_raw_scrape_gap(samples, start, end)
             if gap is not None:
                 gaps.append(ObservationGap(gap, "app_coverage"))
-    if not observed_target:
-        return ObservationGap(start, "app_coverage")
     return min(gaps, key=lambda gap: (gap.timestamp, gap.reason != "app_restart"), default=None)
 
 
-def first_request_gap(series: list[dict], start: float, end: float) -> ObservationGap | None:
-    """Check business request counters at successful app scrapes over [start, end)."""
+def target_request_gap(snapshots, start, end, flat_changes) -> ObservationGap | None:
+    """Validate one target's counters and record intervals proven to have no requests."""
     freshness = 2 * SCRAPE_INTERVAL
-    snapshots = {
-        float(ts): {} for s in raw_app_series(series, "up") for ts, value in s["values"]
-        if float(value) == 1 and float(ts) + freshness >= start and float(ts) <= end + freshness
-    }
-    # A matrix entry identifies one label set. Comparing individual counters catches
-    # resets and disappearing series even when other routes continue to increase.
-    for label_set, counter in enumerate(raw_app_series(series, "http_requests_total")):
-        for ts, value in counter["values"]:
-            timestamp = float(ts)
-            if timestamp in snapshots:
-                snapshots[timestamp][label_set] = float(value)
-
     leading = max((ts for ts in snapshots if ts <= start), default=None)
     if leading is None:
         return ObservationGap(start, "traffic_unknown")
     previous_ts = leading
     previous = {}
-    silent_since = start
     for ts in sorted(ts for ts in snapshots if ts >= leading):
         covered_to = min(ts, end)
         if covered_to > previous_ts + freshness:
@@ -423,16 +421,55 @@ def first_request_gap(series: list[dict], start: float, end: float) -> Observati
             if ts < end:
                 return ObservationGap(max(start, ts), "traffic_unknown")
             break
-        if any(value > previous.get(label, 0) for label, value in current.items()):
-            silent_since = max(start, ts)
-        elif covered_to >= silent_since + SCRAPE_INTERVAL:
-            return ObservationGap(silent_since, "traffic_silent")
+        if previous and all(value == previous.get(label, 0) for label, value in current.items()):
+            flat_changes[max(start, previous_ts)] += 1
+            flat_changes[covered_to] -= 1
         if ts >= end:
             break
         previous_ts, previous = ts, current
     if end > previous_ts + freshness:
         return ObservationGap(previous_ts + freshness, "traffic_unknown")
     return None
+
+
+def first_request_gap(series: list[dict], start: float, end: float) -> ObservationGap | None:
+    """Require continuous counters per target, but check traffic across the whole app."""
+    freshness = 2 * SCRAPE_INTERVAL
+    by_target = {
+        target: {float(ts): {} for ts, value in values
+                 if float(value) == 1 and float(ts) + freshness >= start and float(ts) <= end + freshness}
+        for target, values in app_up_by_target(series, end).items()
+    }
+    if not by_target:
+        return ObservationGap(start, "traffic_unknown")
+    for label_set, counter in enumerate(raw_app_series(series, "http_requests_total")):
+        snapshots = by_target.get(app_target(counter), {})
+        for ts, value in counter["values"]:
+            timestamp = float(ts)
+            if timestamp in snapshots:
+                snapshots[timestamp][label_set] = float(value)
+
+    flat_changes = Counter()
+    gaps = []
+    for snapshots in by_target.values():
+        gap = target_request_gap(snapshots, start, end, flat_changes)
+        if gap is not None:
+            gaps.append(gap)
+
+    # Scrape clocks can differ. Count only the overlap of proven idle intervals.
+    idle = 0
+    silent_since = None
+    for ts, change in sorted(flat_changes.items()):
+        idle += change
+        if idle == len(by_target):
+            if silent_since is None:
+                silent_since = ts
+        elif silent_since is not None:
+            if ts >= silent_since + SCRAPE_INTERVAL:
+                gaps.append(ObservationGap(silent_since, "traffic_silent"))
+                break
+            silent_since = None
+    return min(gaps, key=lambda gap: gap.timestamp, default=None)
 
 
 def closing_scrapes(rows, metric: str, end: float, query_end: float) -> set:
@@ -447,7 +484,7 @@ def closing_scrapes(rows, metric: str, end: float, query_end: float) -> set:
                 continue
             if (metric == "up" and value != 1) or (metric == "process_start_time_seconds" and value == 0):
                 continue
-            samples.add((row["metric"].get("instance"), ts))
+            samples.add((app_target(row), ts))
     return samples
 
 
@@ -465,11 +502,14 @@ def first_workload_gap(start: float, end: float) -> ObservationGap | None:
         # A restart between the last scrape and the CLI invocation is still invisible.
         # Only a subsequent successful scrape of the same target closes that tail.
         closing = [closing_scrapes(rows, name, end, query_end) for name in metrics]
-        if set.intersection(*closing):
+        targets = app_up_by_target(rows, end)
+        closed = {target for target, _ in set.intersection(*closing)}
+        pending = targets.keys() - closed
+        if not pending:
             return None
         if now >= deadline:
             return ObservationGap(end, "app_boundary")
-        last_scrape = max(float(ts) for row in raw_app_series(rows, "up") for ts, _ in row["values"])
+        last_scrape = max(float(ts) for target in pending for ts, _ in targets[target])
         delay = max(1.0, last_scrape + SCRAPE_INTERVAL + 0.5 - now)
         time.sleep(min(delay, deadline - now))
 

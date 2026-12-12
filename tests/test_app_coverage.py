@@ -4,11 +4,19 @@ from unittest.mock import patch
 from check import check
 
 
-def vector(name, values, instance="app:8000", job="app"):
+def vector(name, values, instance="app:8000", job="app", **labels):
     return {
-        "metric": {"job": job, "instance": instance, "__name__": name},
+        "metric": {"job": job, "instance": instance, "__name__": name, **labels},
         "values": [[ts, str(value)] for ts, value in values],
     }
+
+
+def app_target(times, **labels):
+    return [
+        vector("up", [(ts, 1) for ts in times], **labels),
+        vector("process_start_time_seconds", [(ts, 50) for ts in times], **labels),
+        vector("http_requests_total", [(ts, ts) for ts in times], endpoint="/pay", **labels),
+    ]
 
 
 class AppCoverageTests(unittest.TestCase):
@@ -65,6 +73,54 @@ class AppCoverageTests(unittest.TestCase):
         ]
         self.assertIsNone(check.first_app_gap(rows, 100, 120))
 
+    def check_at_deadline(self, rows):
+        with (
+            patch.object(check.time, "time", return_value=135),
+            patch.object(check, "api", return_value={"result": rows}),
+        ):
+            return check.first_workload_gap(90, 105)
+
+    def test_new_target_cannot_close_the_window_for_an_earlier_target(self):
+        before = app_target([85, 100], zone="east")
+        for replacement in ({"instance": "new:8000", "zone": "east"}, {"zone": "west"}):
+            with self.subTest(replacement=replacement):
+                after = app_target([115], **replacement)
+                self.assertEqual(self.check_at_deadline(before + after), check.ObservationGap(105, "app_boundary"))
+                complete = app_target([85, 100, 115], zone="east")
+                self.assertIsNone(self.check_at_deadline(complete + after))
+
+    def test_healthy_targets_can_be_scraped_at_different_times(self):
+        rows = app_target([85, 100, 115], zone="east") + app_target([80, 95, 110], zone="west")
+        self.assertIsNone(self.check_at_deadline(rows))
+
+    def test_exported_route_label_preserves_the_scrape_endpoint(self):
+        rows = app_target([85, 100, 115])
+        for row in rows:
+            if row["metric"]["__name__"] == "http_requests_total":
+                row["metric"]["exported_endpoint"] = row["metric"]["endpoint"]
+            row["metric"]["endpoint"] = "east"
+        self.assertIsNone(self.check_at_deadline(rows))
+        rows[-1]["metric"]["endpoint"] = "west"
+        self.assertEqual(self.check_at_deadline(rows), check.ObservationGap(90, "traffic_unknown"))
+
+    def test_each_target_needs_its_own_aligned_closing_samples(self):
+        east = app_target([85, 100, 115], zone="east")
+        for missing in ("up", "process_start_time_seconds", "http_requests_total"):
+            with self.subTest(missing=missing):
+                west = app_target([85, 100, 115], zone="west")
+                for row in west:
+                    if row["metric"]["__name__"] == missing:
+                        row["values"][-1][0] = 116
+                self.assertEqual(self.check_at_deadline(east + west), check.ObservationGap(105, "app_boundary"))
+
+    def test_busy_target_cannot_mask_missing_counters_on_a_peer(self):
+        east = app_target([85, 100, 115], zone="east")
+        for peer_labels in ({"zone": "west"}, {}):
+            with self.subTest(peer_labels=peer_labels):
+                peer = [row for row in app_target([85, 100, 115], **peer_labels)
+                        if row["metric"]["__name__"] != "http_requests_total"]
+                self.assertEqual(self.check_at_deadline(east + peer), check.ObservationGap(90, "traffic_unknown"))
+
     def test_live_check_waits_for_first_scrape_after_end_to_reveal_restart(self):
         before = [
             vector("up", [(85, 1), (100, 1)]),
@@ -76,10 +132,11 @@ class AppCoverageTests(unittest.TestCase):
             vector("process_start_time_seconds", [(85, 50), (100, 50), (115, 103)]),
             vector("http_requests_total", [(85, 10), (100, 20), (115, 2)]),
         ]
+        later = app_target([110], instance="new:8000")
         with (
-            patch.object(check.time, "time", side_effect=[105, 116]),
+            patch.object(check.time, "time", side_effect=[110, 116]),
             patch.object(check.time, "sleep") as sleep,
-            patch.object(check, "api", side_effect=[{"result": before}, {"result": after}]),
+            patch.object(check, "api", side_effect=[{"result": before + later}, {"result": after + later}]),
         ):
             self.assertEqual(check.first_workload_gap(90, 105), check.ObservationGap(103, "app_restart"))
         sleep.assert_called_once()
