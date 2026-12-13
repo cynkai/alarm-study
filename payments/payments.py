@@ -376,7 +376,19 @@ def cached_event(log, state, identity, size):
     return observed_event(log, state)
 
 
-def active_parts():
+def select_parts(parts, path):
+    """Sample each matching part once, in order, up to the first error response."""
+    selected = []
+    for part in parts:
+        if part["path"] != path or random.random() >= float(part.get("rate", 1.0)):
+            continue
+        selected.append(part)
+        if part["type"] == "error":
+            break
+    return selected
+
+
+def active_parts(path):
     global _observation, _watched_run
     worker = None
     with _lock, open(LOG, "a+") as log:
@@ -389,10 +401,13 @@ def active_parts():
         size = os.fstat(log.fileno()).st_size
         previous = cached_event(log, s, identity, size)
         now = time.time()
-        on = s["start"] <= now < s["end"] and previous not in {"off", "stopped", "replaced"}
+        in_window = s["start"] <= now < s["end"] and previous not in {"off", "stopped", "replaced"}
+        # Select and journal against the same reservation. Apply delays after releasing the lock.
+        selected = select_parts(s["parts"], path) if in_window else []
         event = None
-        if on and previous is None:
-            event = {"event": "on", "late_by_s": round(now - s["start"], 1), "activated_at": now}
+        if selected and previous is None:
+            event = {"event": "on", "late_by_s": round(now - s["start"], 1), "activated_at": now,
+                     "path": path, "types": [part["type"] for part in selected]}
         elif now >= s["end"] and previous == "on":
             event = {"event": "off"}
         if event is not None:
@@ -404,7 +419,7 @@ def active_parts():
             previous = event["event"]
             size = os.fstat(log.fileno()).st_size
         _observation = (identity, size, previous)
-        if on and s.get("run_id") and _watched_run != s["run_id"]:
+        if in_window and previous == "on" and s.get("run_id") and _watched_run != s["run_id"]:
             _watched_run = s["run_id"]
             worker = record_rule_snapshot if event else resume_rule_watch
     if worker is not None:
@@ -415,13 +430,11 @@ def active_parts():
                 if _watched_run == s["run_id"]:
                     _watched_run = None
             app.logger.warning("알람 룰 기록을 시작하지 못함: %s", error)
-    return s["parts"] if on else []
+    return selected
 
 
 def injected_error(path):
-    for p in active_parts():
-        if p["path"] != path or random.random() >= float(p.get("rate", 1.0)):
-            continue
+    for p in active_parts(path):
         if p["type"] == "latency":
             time.sleep(p["ms"] / 1000)
         elif p["type"] == "error":
