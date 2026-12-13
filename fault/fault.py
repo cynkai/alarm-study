@@ -6,7 +6,7 @@ import shlex
 import sys
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -194,14 +194,41 @@ def stop():
     print("장애 해제")
 
 
+def activation_status(log, run_id, expired):
+    armed = False
+    for line in log:
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if record.get("run_id") != run_id:
+            continue
+        if record["event"] == "armed":
+            armed = True
+        elif armed and record["event"] == "on":
+            return f"최초 활성화: {kst(record.get('activated_at', record['ts']))}"
+    if not armed:
+        return "활성화 여부를 확인할 수 없음"
+    return "활성화 기록 없이 종료" if expired else "첫 장애 적용 대기 중"
+
+
 def status():
-    try:
-        with open(STATE) as f:
-            s = json.load(f)
-    except FileNotFoundError:
-        print("켜진 장애 없음")
-        return
-    now = time.time()
+    with ExitStack() as stack:
+        try:
+            log = stack.enter_context(open(LOG))
+            if fcntl is not None:
+                fcntl.flock(log, fcntl.LOCK_SH)
+        except FileNotFoundError:
+            log = ()
+        try:
+            with open(STATE) as f:
+                s = json.load(f)
+        except FileNotFoundError:
+            print("켜진 장애 없음")
+            return
+        now = time.time()
+        activation = None
+        if s.get("run_id") and now >= s["start"]:
+            activation = activation_status(log, s["run_id"], now >= s["end"])
     if now < s["start"]:
         state = "예약 대기 중"
     elif now < s["end"]:
@@ -211,6 +238,8 @@ def status():
     print(f"{state}: {kst(s['start'])} ~ {kst(s['end'])}")
     if "run_id" in s:
         print(f"실행 ID: {s['run_id']}")
+    if activation:
+        print(activation)
 
 
 def show_log():
