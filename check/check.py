@@ -1032,12 +1032,12 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         elif first_transition is None and now < armed["start"]:
             message = f"예약 시작 전 ({kst(armed['start'])} 시작 예정)"
         elif first_transition is None and now < armed["end"]:
-            message = "활성화 기록을 기다리는 중. payments에 요청이 들어오는지 확인하세요."
+            message = "활성화 기록을 기다리는 중. payments의 대상 경로에 요청이 들어오는지와 장애 적용 확률(rate)을 확인하세요."
         # fault.log timestamps have millisecond precision.
         elif first_transition is not None and first_transition["ts"] < round(armed["end"], 3):
             message = "활성화 기록 없이 예약이 취소됨."
         else:
-            message = "활성화 기록 없이 예약 구간이 끝남. 집계할 장애 구간이 없음."
+            message = "활성화 기록 없이 예약 구간이 끝남. 집계할 장애 구간이 없음. 대상 경로와 장애 적용 확률(rate)을 확인하세요."
         print(message, file=error_output)
         return 1
 

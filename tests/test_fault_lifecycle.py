@@ -32,10 +32,10 @@ class LifecycleFixture(unittest.TestCase):
         self.clock = self.enterContext(patch.object(fault.time, "time", return_value=1000))
         self.enterContext(redirect_stdout(io.StringIO()))
 
-    def start(self, at: str = "now") -> str:
+    def start(self, at: str = "now", *, parts=None) -> str:
         scenario = {
             "at": at, "duration_s": 60,
-            "parts": [{"type": "error", "path": "/pay", "rate": 1}],
+            "parts": parts if parts is not None else [{"type": "error", "path": "/pay", "rate": 1}],
         }
         code = base64.urlsafe_b64encode(json.dumps(scenario).encode()).decode()
         fault.start(code)
@@ -120,9 +120,82 @@ class PaymentsLifecycleTests(LifecycleFixture):
         kwargs = self.threads.call_args.kwargs
         kwargs["target"](*kwargs["args"])
 
+    def test_other_routes_and_probability_misses_never_activate_an_expired_run(self):
+        run = self.start(parts=[{"type": "error", "path": "/pay", "rate": 0.1}])
+        with patch.object(payments.random, "random", return_value=0.1) as draw:
+            self.assertFalse(payments.injected_error("/stock"))
+            draw.assert_not_called()
+            self.assertFalse(payments.injected_error("/pay"))
+            self.clock.return_value = 1060
+            self.assertFalse(payments.injected_error("/pay"))
+            draw.assert_called_once()
+        self.assertEqual(self.transitions(), [("armed", run)])
+        self.threads.assert_not_called()
+
+    def test_first_selected_request_sets_activation_time_and_rule_snapshot(self):
+        run = self.start(parts=[{"type": "error", "path": "/pay", "rate": 0.5}])
+        with patch.object(payments.random, "random", side_effect=[0.7, 0.3, 0.8]) as draw:
+            self.assertFalse(payments.injected_error("/stock"))
+            self.assertFalse(payments.injected_error("/pay"))
+            self.assertEqual(self.transitions(), [("armed", run)])
+            self.clock.return_value = 1025
+            self.assertTrue(payments.injected_error("/pay"))
+            self.assertFalse(payments.injected_error("/pay"))
+            self.assertEqual(draw.call_count, 3)
+        self.threads.assert_called_once_with(target=payments.record_rule_snapshot, args=(run, 1025), daemon=True)
+        on = json.loads(self.log.read_text().splitlines()[-1])
+        self.assertEqual((on["ts"], on["activated_at"], on["late_by_s"]), (1025, 1025, 25))
+        self.assertEqual((on["path"], on["types"]), ("/pay", ["error"]))
+        self.run_worker()
+        self.assertEqual(self.transitions(), [("armed", run), ("on", run), ("rule_snapshot", run)])
+
+    def test_latency_activates_before_sleep_and_error_stops_further_selection(self):
+        run = self.start(parts=[
+            {"type": "latency", "path": "/stock", "ms": 50},
+            {"type": "error", "path": "/stock", "rate": 0.5},
+            {"type": "latency", "path": "/stock", "ms": 200},
+        ])
+
+        def check_delay(seconds):
+            self.assertFalse(payments._lock.locked())
+            self.assertEqual(self.transitions(), [("armed", run), ("on", run)])
+
+        with (patch.object(payments.random, "random", side_effect=[0, 0.9, 0, 0, 0.1]) as draw,
+              patch.object(payments.time, "sleep", side_effect=check_delay) as sleep):
+            self.assertFalse(payments.injected_error("/stock"))
+            self.assertTrue(payments.injected_error("/stock"))
+        self.assertEqual(sleep.call_args_list, [call(0.05), call(0.2), call(0.05)])
+        self.assertEqual(draw.call_count, 5)
+        self.threads.assert_called_once()
+        on = json.loads(self.log.read_text().splitlines()[-1])
+        self.assertEqual((on["path"], on["types"]), ("/stock", ["latency", "latency"]))
+
+    def test_replacement_and_concurrent_requests_activate_only_the_matching_run_once(self):
+        first = self.start()
+        self.assertFalse(payments.injected_error("/stock"))
+        second = self.start(parts=[{"type": "error", "path": "/stock"}])
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(payments.injected_error, ["/pay", "/stock"] * 4))
+        self.assertEqual(results, [False, True] * 4)
+        self.assertEqual(self.transitions(), [
+            ("armed", first), ("replaced", first), ("armed", second), ("on", second),
+        ])
+        self.threads.assert_called_once_with(target=payments.record_rule_snapshot, args=(second, 1000), daemon=True)
+
+    def test_unrelated_requests_resume_an_activated_watch_and_close_expiry(self):
+        run = self.start()
+        self.assertTrue(payments.injected_error("/pay"))
+        payments._observation = payments._watched_run = None
+        self.clock.return_value = 1010
+        self.assertFalse(payments.injected_error("/stock"))
+        self.threads.assert_called_with(target=payments.resume_rule_watch, args=(run, 1010), daemon=True)
+        self.clock.return_value = 1060
+        self.assertFalse(payments.injected_error("/stock"))
+        self.assertEqual(self.transitions(), [("armed", run), ("on", run), ("off", run)])
+
     def test_each_activation_records_the_loaded_settings_once(self) -> None:
         run = self.start("1970-01-01T00:18:20+00:00")
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         self.rules_api.assert_not_called()
         group = {"file": "/etc/prometheus/rules/shop.yml", "name": "shop", "rules": [
             {"type": "alerting", "name": "Checkout", "query": "up", "duration": hold, "labels": {"variant": label},
@@ -132,14 +205,14 @@ class PaymentsLifecycleTests(LifecycleFixture):
         self.rules["data"]["groups"].append(group)
         self.parsed["up"] = {"type": "vectorSelector", "matchers": [{"name": "__name__", "type": "=", "value": "up"}]}
         self.clock.return_value = 1100
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         self.threads.assert_called_once_with(target=payments.record_rule_snapshot, args=(run, 1100), daemon=True)
         self.run_worker()
         group["rules"][0]["duration"] = 60
         payments._observation = None
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         self.clock.return_value = 1160
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         self.threads.assert_called_once()
         self.assertEqual(self.rules_api.call_args_list, [
             call(payments.PROM + "/api/v1/rules?exclude_alerts=true", timeout=1),
@@ -148,7 +221,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
         ])
 
         later = self.start()
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         self.assertEqual(self.threads.call_count, 2)
         self.run_worker()
         snapshots = {record["run_id"]: record["rules"] for record in map(json.loads, self.log.read_text().splitlines())
@@ -278,7 +351,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
         for name in ("requests", "rec"):
             self.parsed[name] = {"type": "vectorSelector", "matchers": [{"name": "__name__", "type": "=", "value": name}]}
         run = self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         self.run_worker()
 
         def epoch(ts):
@@ -313,13 +386,13 @@ class PaymentsLifecycleTests(LifecycleFixture):
 
     def test_restart_resumes_the_latest_epoch_once_and_late_workers_cannot_append(self):
         run = self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         self.run_worker()
         self.clock.return_value = 1010
         self.assertTrue(payments.save_rule_snapshot(run, 1000, "rule_dependencies", (1005, [])))
         self.assertTrue(payments.save_rule_snapshot(run, 1000, "rule_dependencies", (1005, [])))
         payments._watched_run = payments._observation = None
-        payments.active_parts()
+        payments.active_parts("/pay")
         self.assertEqual(self.threads.call_args.kwargs["target"], payments.resume_rule_watch)
         self.run_worker()
         self.watch_mock.assert_called_with(run, 1010, 1005)
@@ -340,14 +413,14 @@ class PaymentsLifecycleTests(LifecycleFixture):
                 def recover(seconds):
                     self.assertGreater(seconds, 0)
                     self.clock.return_value += seconds
-                    self.assertTrue(payments.active_parts())
+                    self.assertTrue(payments.active_parts("/pay"))
                     self.rules_api.side_effect = self.prometheus_response
 
                 self.threads.reset_mock()
                 self.rules_api.side_effect = unavailable
                 run = self.start()
                 activated_at = self.clock.return_value
-                self.assertTrue(payments.active_parts())
+                self.assertTrue(payments.active_parts("/pay"))
                 with patch.object(payments.time, "sleep", side_effect=recover), self.assertLogs(payments.app.logger):
                     self.run_worker()
                 self.threads.assert_called_once()
@@ -362,7 +435,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
         for action in ("stop", "replace", "expire"):
             with self.subTest(action=action):
                 run = self.start()
-                self.assertTrue(payments.active_parts())
+                self.assertTrue(payments.active_parts("/pay"))
                 self.rules_api.reset_mock()
                 self.rules_api.side_effect = TimeoutError("timeout")
 
@@ -386,7 +459,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
     def test_retry_rejects_a_reload_after_activation_in_the_same_millisecond(self) -> None:
         self.clock.return_value = 1000.12355
         run = self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         self.rules_api.side_effect = TimeoutError("timeout")
 
         def reload_and_recover(seconds):
@@ -409,7 +482,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
                 self.clock.return_value = 1000
                 run = self.start()
                 self.clock.return_value = 1000.12355
-                self.assertTrue(payments.active_parts())
+                self.assertTrue(payments.active_parts("/pay"))
                 if legacy:
                     records = [json.loads(line) for line in self.log.read_text().splitlines()]
                     records[-1].pop("activated_at", None)  # Older on events contain only rounded ts.
@@ -418,7 +491,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
                 self.clock.return_value = 1010
                 self.metrics = (b"prometheus_config_last_reload_success_timestamp_seconds " + epoch
                                 + b"\nprometheus_config_last_reload_successful 1\n")
-                self.assertTrue(payments.active_parts())
+                self.assertTrue(payments.active_parts("/pay"))
                 if captured:
                     self.run_worker()
                 else:
@@ -429,11 +502,11 @@ class PaymentsLifecycleTests(LifecycleFixture):
 
     def test_two_workers_capturing_the_same_activation_write_one_snapshot(self) -> None:
         run = self.start()
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         initial = self.threads.call_args.kwargs
         payments._watched_run = payments._observation = None
         self.clock.return_value = 1010
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         resumed = self.threads.call_args.kwargs
         both_reading = threading.Barrier(2, timeout=3)
 
@@ -451,7 +524,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
 
     def test_existing_snapshot_without_reload_timestamp_is_preserved(self) -> None:
         run = self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         legacy = {"event": "rule_snapshot", "run_id": run, "ts": 1000, "rules": []}
         with self.log.open("a") as log:
             log.write(json.dumps(legacy) + "\n")
@@ -467,7 +540,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
     def test_permanent_http_error_leaves_snapshot_unavailable_without_retry(self) -> None:
         self.rules_api.side_effect = HTTPError(payments.PROM, 404, "missing", {}, None)
         run = self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         with patch.object(payments.time, "sleep", side_effect=AssertionError("retried 404")), self.assertLogs(payments.app.logger):
             self.run_worker()
         self.rules_api.assert_called_once()
@@ -477,8 +550,8 @@ class PaymentsLifecycleTests(LifecycleFixture):
         self.threads.return_value.start.side_effect = [RuntimeError("can't start new thread"), None]
         run = self.start()
         with self.assertLogs(payments.app.logger, level="WARNING"):
-            self.assertTrue(payments.active_parts())
-        self.assertTrue(payments.active_parts())
+            self.assertTrue(payments.active_parts("/pay"))
+        self.assertTrue(payments.active_parts("/pay"))
         self.assertEqual(self.threads.call_count, 2)
         self.run_worker()
         self.assertEqual(self.transitions(), [("armed", run), ("on", run), ("rule_snapshot", run)])
@@ -494,7 +567,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
             return open(path, mode, **kwargs)
 
         run = self.start()
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         with patch.object(payments, "open", open_for_capture, create=True), self.assertLogs(payments.app.logger):
             self.run_worker()
         fault.stop()
@@ -522,10 +595,10 @@ class PaymentsLifecycleTests(LifecycleFixture):
                 run = self.start()
                 with ThreadPoolExecutor(max_workers=2) as requests:
                     try:
-                        activating = requests.submit(payments.active_parts)
+                        activating = requests.submit(payments.active_parts, "/pay")
                         self.assertTrue(entered.wait(timeout=2))
                         self.assertTrue(activating.result(timeout=2))
-                        self.assertTrue(requests.submit(payments.active_parts).result(timeout=2))
+                        self.assertTrue(requests.submit(payments.active_parts, "/pay").result(timeout=2))
                         if action == "stop":
                             requests.submit(fault.stop).result(timeout=2)
                         elif action == "replace":
@@ -555,7 +628,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
             with self.subTest(response=response):
                 self.rules = response
                 run = self.start()
-                self.assertTrue(payments.active_parts())
+                self.assertTrue(payments.active_parts("/pay"))
                 with self.assertLogs(payments.app.logger, level="WARNING"):
                     self.run_worker()
                 self.assertNotIn(("rule_snapshot", run), self.transitions())
@@ -569,7 +642,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
             with self.subTest(value=value, successful=successful):
                 self.clock.return_value = 1000.12355
                 run = self.start()
-                self.assertTrue(payments.active_parts())
+                self.assertTrue(payments.active_parts("/pay"))
                 self.clock.return_value = 1010
                 self.metrics = b"another_metric 1\n"
                 if successful is not None:
@@ -586,18 +659,18 @@ class PaymentsLifecycleTests(LifecycleFixture):
     def test_capture_clock_earlier_than_activation_is_discarded(self) -> None:
         run = self.start()
         self.clock.return_value = 1005
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         self.clock.return_value = 1004
         self.run_worker()
         self.assertEqual(self.transitions(), [("armed", run), ("on", run)])
 
     def test_active_replacement_observes_new_run_without_idle(self) -> None:
         first = self.start()
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
 
         second = self.start()
-        self.assertTrue(payments.active_parts())
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
+        self.assertTrue(payments.active_parts("/pay"))
 
         self.assertNotEqual(first, second)
         self.assertEqual(self.transitions(), [
@@ -607,11 +680,11 @@ class PaymentsLifecycleTests(LifecycleFixture):
 
     def test_immediate_restart_observes_new_run_without_idle(self) -> None:
         first = self.start()
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
 
         fault.stop()
         second = self.start()
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
 
         self.assertNotEqual(first, second)
         self.assertEqual(self.transitions(), [
@@ -621,11 +694,11 @@ class PaymentsLifecycleTests(LifecycleFixture):
 
     def test_natural_expiry_closes_observed_run_once(self) -> None:
         run_id = self.start()
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
 
         self.clock.return_value = 1060
-        self.assertEqual(payments.active_parts(), [])
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
 
         self.assertEqual(self.transitions(), [
             ("armed", run_id), ("on", run_id), ("off", run_id),
@@ -633,14 +706,14 @@ class PaymentsLifecycleTests(LifecycleFixture):
 
     def test_future_replacement_never_emits_stale_off_for_new_run(self) -> None:
         first = self.start()
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
 
         second = self.start("1970-01-01T00:18:20+00:00")
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         self.clock.return_value = 1100
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         self.clock.return_value = 1160
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
 
         self.assertEqual(self.transitions(), [
             ("armed", first), ("on", first), ("replaced", first),
@@ -649,14 +722,14 @@ class PaymentsLifecycleTests(LifecycleFixture):
 
     def test_restart_preserves_on_and_closes_expiry_once(self) -> None:
         run_id = self.start()
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         payments._observation = None
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         self.clock.return_value = 1060
         payments._observation = None
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         payments._observation = None
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         self.assertEqual(self.transitions(), [
             ("armed", run_id), ("on", run_id), ("off", run_id),
         ])
@@ -668,34 +741,34 @@ class PaymentsLifecycleTests(LifecycleFixture):
                 run_id = self.start()
                 payments._observation = None
                 self.clock.return_value = timestamp
-                self.assertEqual(bool(payments.active_parts()), timestamp < 1060)
+                self.assertEqual(bool(payments.active_parts("/pay")), timestamp < 1060)
                 self.assertEqual([event for event, rid in self.transitions() if rid == run_id], expected)
 
     def test_independent_workers_refresh_on_and_off_before_writing(self) -> None:
         run_id = self.start("1970-01-01T00:18:20+00:00")
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         waiting_worker = payments._observation
         self.clock.return_value = 1100
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         active_worker = payments._observation
         payments._observation = waiting_worker
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         self.clock.return_value = 1160
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         payments._observation = active_worker
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         self.assertEqual(self.transitions(), [
             ("armed", run_id), ("on", run_id), ("off", run_id),
         ])
 
     def test_terminal_observation_cannot_resurrect_after_clock_moves_back(self) -> None:
         run_id = self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         self.clock.return_value = 1060
-        payments.active_parts()
+        payments.active_parts("/pay")
         self.clock.return_value = 1001
         payments._observation = None
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         self.assertEqual(self.transitions(), [
             ("armed", run_id), ("on", run_id), ("off", run_id),
         ])
@@ -709,39 +782,39 @@ class PaymentsLifecycleTests(LifecycleFixture):
         del records[0]["run_id"]
         records.append({"ts": 1000, "event": "on"})
         self.log.write_text("".join(json.dumps(record) + "\n" for record in records))
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         self.clock.return_value = 1060
         payments._observation = None
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         records = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertEqual([record["event"] for record in records], ["armed", "on", "off"])
 
     def test_unchanged_requests_do_not_rescan_journal(self) -> None:
         self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         with patch.object(payments, "observed_event", side_effect=AssertionError("rescanned")):
-            self.assertTrue(payments.active_parts())
-            self.assertTrue(payments.active_parts())
+            self.assertTrue(payments.active_parts("/pay"))
+            self.assertTrue(payments.active_parts("/pay"))
 
     def test_restart_after_stop_does_not_emit_stale_observation(self) -> None:
         run_id = self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         fault.stop()
         payments._observation = None
         self.clock.return_value = 1060
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         self.assertEqual(self.transitions(), [
             ("armed", run_id), ("on", run_id), ("stopped", run_id),
         ])
 
     def test_new_run_does_not_inherit_legacy_or_other_run_observations(self) -> None:
         first = self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         with self.log.open("a") as log:
             log.write(json.dumps({"event": "off", "ts": 1000}) + "\n")
         second = self.start()
         payments._observation = None
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         records = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertEqual([record["event"] for record in records if record.get("run_id") == second],
                          ["armed", "on"])
@@ -756,21 +829,21 @@ class PaymentsLifecycleTests(LifecycleFixture):
         del armed["run_id"]
         records = [armed, {"event": "off", "ts": 1000}, {"event": "on", "ts": 1001}]
         self.log.write_text("\n" + "\n\n".join(json.dumps(record) for record in records) + "\n")
-        self.assertTrue(payments.active_parts())
+        self.assertTrue(payments.active_parts("/pay"))
         self.clock.return_value = 1060
         payments._observation = None
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         events = [json.loads(line)["event"] for line in self.log.read_text().splitlines() if line.strip()]
         self.assertEqual(events, ["armed", "off", "on", "off"])
 
     def test_recovery_ignores_activation_after_terminal_record(self) -> None:
         run_id = self.start()
-        payments.active_parts()
+        payments.active_parts("/pay")
         with self.log.open("a") as log:
             for event in ("off", "on"):
                 log.write(json.dumps({"event": event, "ts": 1000, "run_id": run_id}) + "\n")
         payments._observation = None
-        self.assertEqual(payments.active_parts(), [])
+        self.assertEqual(payments.active_parts("/pay"), [])
         self.assertEqual(self.transitions(), [
             ("armed", run_id), ("on", run_id), ("off", run_id), ("on", run_id),
         ])
