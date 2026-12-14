@@ -261,7 +261,7 @@ class ObservationGap:
         "coverage", "restart", "unknown", "app_coverage", "app_restart",
         "traffic_silent", "traffic_unknown", "app_boundary", "rule_failure", "rule_coverage", "rule_boundary",
         "alert_ambiguous", "alert_unmatched", "alert_missing", "alert_duplicate", "alert_for_changed",
-        "alert_query_changed", "alert_query_unknown",
+        "alert_query_changed", "alert_query_unknown", "alert_inputs_changed", "alert_inputs_unknown",
     ] = "coverage"
     group: str | None = None
     until: float | None = None
@@ -841,6 +841,7 @@ def alert_setting_gaps(snapshot, epochs, fault_on, observed_end):
     for rule in snapshot:
         key = alert_identity(rule)
         original_query = rule.get("query_sha256")
+        original_inputs = rule.get("inputs_sha256")
         for epoch, graph in reloads:
             current = graph.get(key)
             if current is None:
@@ -855,6 +856,11 @@ def alert_setting_gaps(snapshot, epochs, fault_on, observed_end):
             current_query = current.get("query_sha256")
             if original_query != current_query:
                 reason = "alert_query_changed" if original_query and current_query else "alert_query_unknown"
+                changes[key] = ObservationGap(epoch, reason, rule["group"])
+                break
+            current_inputs = current.get("inputs_sha256")
+            if original_inputs != current_inputs:
+                reason = "alert_inputs_changed" if original_inputs and current_inputs else "alert_inputs_unknown"
                 changes[key] = ObservationGap(epoch, reason, rule["group"])
                 break
     return changes
@@ -896,6 +902,10 @@ def gap_message(gap):
         return f"{kst(gap.timestamp)} 리로드로 알람 룰의 쿼리 식이 변경됐습니다."
     if gap.reason == "alert_query_unknown":
         return f"{kst(gap.timestamp)} 리로드 전후의 쿼리 식 기록이 불완전해 변경 여부를 확인할 수 없습니다."
+    if gap.reason == "alert_inputs_changed":
+        return f"{kst(gap.timestamp)} 리로드로 이 알람이 참조하는 룰의 구성이나 설정이 변경됐습니다."
+    if gap.reason == "alert_inputs_unknown":
+        return f"{kst(gap.timestamp)} 리로드 전후에 이 알람이 참조하는 룰의 설정을 비교할 수 없습니다."
     if gap.reason in {"alert_ambiguous", "alert_unmatched"}:
         labels = json.dumps(gap.observed_labels, ensure_ascii=False, sort_keys=True)
         detail = "여러 룰과 일치함" if gap.reason == "alert_ambiguous" else "어느 룰과도 일치하지 않음"
