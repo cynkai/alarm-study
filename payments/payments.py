@@ -143,8 +143,9 @@ class RuleProducer:
     name: str
     labels: dict[str, str]
     query: str | None
+    interval: float | None
     duration: float | None = None
-    keep_firing_for: float = 0
+    keep_firing_for: float | None = None
 
     def outputs(self):
         if self.duration is None:
@@ -158,7 +159,7 @@ class RuleProducer:
             yield {**fixed, "__name__": "ALERTS", "alertstate": state}
 
     def digest(self) -> bytes:
-        definition = [self.group, self.name, self.labels, self.query, self.duration, self.keep_firing_for]
+        definition = [self.group, self.name, self.labels, self.query, self.duration, self.keep_firing_for, self.interval]
         return hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).digest()
 
 
@@ -220,6 +221,12 @@ def add_evaluation_groups(alerts, producers):
             alert["evaluation_rules"] = {group: sorted(rules_by_group[group]) for group in alert["evaluation_groups"]}
 
 
+def rule_seconds(value) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError("invalid rule duration")
+    return float(value)
+
+
 def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
     """Read one configuration and bind its dependency graph to the observed reload epoch."""
     try:
@@ -236,6 +243,9 @@ def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
             if not file or not isinstance(group_name, str) or not group_name or not isinstance(group["rules"], list):
                 raise ValueError("invalid rule group")
             group_key = group["file"] + ";" + group_name
+            interval = rule_seconds(group["interval"]) if "interval" in group else None
+            if interval == 0:
+                raise ValueError("invalid rule group interval")
             for rule in group["rules"]:
                 name = rule["name"]
                 if not isinstance(name, str) or not name:
@@ -248,21 +258,24 @@ def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
                     raise ValueError("invalid rule labels")
                 if rule["type"] == "recording":
                     # The rules API returns effective labels after group/rule overrides.
-                    producers.append(RuleProducer(group_key, name, labels, query))
+                    producers.append(RuleProducer(group_key, name, labels, query, interval))
                     continue
-                duration = rule["duration"]
                 if rule["type"] != "alerting":
                     raise ValueError("invalid alerting rule")
-                if type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0:
-                    raise ValueError("invalid rule duration")
+                duration = rule_seconds(rule["duration"])
+                keep = rule_seconds(rule["keepFiringFor"]) if "keepFiringFor" in rule else None
                 alert = {"file": file, "group": group_name, "name": name, "labels": labels, "duration": duration}
+                if keep is not None:
+                    alert["keep_firing_for"] = keep
+                if interval is not None:
+                    alert["interval"] = interval
                 if query is not None:
                     # Compare the expression Prometheus loaded without copying PromQL into fault.log.
                     alert["query_sha256"] = hashlib.sha256(query.encode()).hexdigest()
                 # A label template can read additional series outside the main expression.
                 if any("{{" in value and "query" in value for value in labels.values()):
                     query = None
-                producers.append(RuleProducer(group_key, name, labels, query, duration, rule.get("keepFiringFor", 0)))
+                producers.append(RuleProducer(group_key, name, labels, query, interval, duration, keep))
                 alerts.append((alert, group_key, query))
         add_evaluation_groups(alerts, producers)
         # A delayed worker may already be seeing the next rule configuration.

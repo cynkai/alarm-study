@@ -261,6 +261,8 @@ class ObservationGap:
         "coverage", "restart", "unknown", "app_coverage", "app_restart",
         "traffic_silent", "traffic_unknown", "app_boundary", "rule_failure", "rule_coverage", "rule_boundary",
         "alert_ambiguous", "alert_unmatched", "alert_missing", "alert_duplicate", "alert_for_changed",
+        "alert_keep_firing_for_changed", "alert_keep_firing_for_unknown",
+        "alert_interval_changed", "alert_interval_unknown",
         "alert_query_changed", "alert_query_unknown", "alert_inputs_changed", "alert_inputs_unknown",
     ] = "coverage"
     group: str | None = None
@@ -271,6 +273,8 @@ class ObservationGap:
     rule: str | None = None
     observed_labels: dict[str, str] | None = field(default=None, hash=False)
     observed_for_seconds: float | None = None
+    observed_keep_firing_for_seconds: float | None = None
+    observed_interval_seconds: float | None = None
 
     def report(self):
         data = {"reason": self.reason, "group": self.group, "timestamp": self.timestamp, "until": self.until}
@@ -280,6 +284,10 @@ class ObservationGap:
             data["observed_labels"] = self.observed_labels
         if self.observed_for_seconds is not None:
             data["observed_for_seconds"] = self.observed_for_seconds
+        if self.observed_keep_firing_for_seconds is not None:
+            data["observed_keep_firing_for_seconds"] = self.observed_keep_firing_for_seconds
+        if self.observed_interval_seconds is not None:
+            data["observed_interval_seconds"] = self.observed_interval_seconds
         return data
 
 
@@ -810,6 +818,8 @@ class RuleObservations:
     file: str | None = None
     group: str | None = None
     gaps: tuple[ObservationGap, ...] = ()
+    keep_firing_for: float | None = None
+    interval: float | None = None
     firing_times: set[float] = field(default_factory=set)
     pending_by_labels: dict[frozenset[tuple[str, str]], set[float]] = field(default_factory=dict)
     attribution_gaps: dict[str, ObservationGap] = field(default_factory=dict)
@@ -851,6 +861,19 @@ def alert_setting_gaps(snapshot, epochs, fault_on, observed_end):
             if current["duration"] != rule["duration"]:
                 changes[key] = ObservationGap(epoch, "alert_for_changed", rule["group"],
                                               observed_for_seconds=current["duration"])
+                break
+            # Old snapshots may lack both timings. A recorded zero is distinct from an unknown value.
+            keep = current.get("keep_firing_for")
+            if keep != rule.get("keep_firing_for"):
+                known = keep is not None and rule.get("keep_firing_for") is not None
+                reason = "alert_keep_firing_for_changed" if known else "alert_keep_firing_for_unknown"
+                changes[key] = ObservationGap(epoch, reason, rule["group"], observed_keep_firing_for_seconds=keep)
+                break
+            interval = current.get("interval")
+            if interval != rule.get("interval"):
+                known = interval is not None and rule.get("interval") is not None
+                reason = "alert_interval_changed" if known else "alert_interval_unknown"
+                changes[key] = ObservationGap(epoch, reason, rule["group"], observed_interval_seconds=interval)
                 break
             # Older runs have no query hashes on either side of a reload.
             current_query = current.get("query_sha256")
@@ -898,6 +921,15 @@ def gap_message(gap):
         return f"{kst(gap.timestamp)} 리로드 후 파일·그룹·이름·라벨이 같은 룰이 여러 개입니다."
     if gap.reason == "alert_for_changed":
         return f"{kst(gap.timestamp)} 리로드로 for가 {fmt(gap.observed_for_seconds)}로 변경됐습니다."
+    if gap.reason == "alert_keep_firing_for_changed":
+        seconds = gap.observed_keep_firing_for_seconds
+        return f"{kst(gap.timestamp)} 리로드로 울림 유지 시간(keep_firing_for)이 {seconds:.12g}초로 변경됐습니다."
+    if gap.reason == "alert_keep_firing_for_unknown":
+        return f"{kst(gap.timestamp)} 리로드 전후의 울림 유지 시간(keep_firing_for)을 비교할 수 없습니다."
+    if gap.reason == "alert_interval_changed":
+        return f"{kst(gap.timestamp)} 리로드로 룰 그룹의 평가 간격이 {gap.observed_interval_seconds:.12g}초로 변경됐습니다."
+    if gap.reason == "alert_interval_unknown":
+        return f"{kst(gap.timestamp)} 리로드 전후의 룰 그룹 평가 간격을 비교할 수 없습니다."
     if gap.reason == "alert_query_changed":
         return f"{kst(gap.timestamp)} 리로드로 알람 룰의 쿼리 식이 변경됐습니다."
     if gap.reason == "alert_query_unknown":
@@ -925,7 +957,8 @@ def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gap
     by_name = {}
     for definition in snapshot:
         rule = RuleObservations(definition["name"], definition["labels"], definition["duration"],
-                                definition["file"], definition["group"], affected.get(alert_identity(definition), ()))
+                                definition["file"], definition["group"], affected.get(alert_identity(definition), ()),
+                                keep_firing_for=definition.get("keep_firing_for"), interval=definition.get("interval"))
         by_name.setdefault(rule.name, []).append(rule)
 
     historical = {}
@@ -973,6 +1006,10 @@ def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gap
             }
         else:
             report = alert_summary(rule, fault_on, observed_end)
+        if rule.keep_firing_for is not None:
+            report["configured_keep_firing_for_seconds"] = rule.keep_firing_for
+        if rule.interval is not None:
+            report["configured_interval_seconds"] = rule.interval
         if rule.file is None:
             if rule.labels:
                 report["observed_labels"] = rule.labels
