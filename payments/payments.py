@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -202,7 +203,7 @@ def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
                 if not isinstance(name, str) or not name:
                     raise ValueError("invalid rule name")
                 query = rule.get("query")
-                if not isinstance(query, str):
+                if not isinstance(query, str) or not query.strip():
                     query = None
                 labels = rule.get("labels", {})
                 if not isinstance(labels, dict) or not all(isinstance(v, str) for v in labels.values()):
@@ -217,6 +218,9 @@ def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
                 if type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0:
                     raise ValueError("invalid rule duration")
                 alert = {"file": file, "group": group_name, "name": name, "labels": labels, "duration": duration}
+                if query is not None:
+                    # Compare the expression Prometheus loaded without copying PromQL into fault.log.
+                    alert["query_sha256"] = hashlib.sha256(query.encode()).hexdigest()
                 alerts.append((alert, group_key, query))
         add_evaluation_groups(alerts, producers)
         # A delayed worker may already be seeing the next rule configuration.

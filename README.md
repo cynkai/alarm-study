@@ -154,7 +154,11 @@ docker compose run --rm -T check result --run RUN_ID --json
 
 실험 중 리로드한 설정이 기록되면 `check result`는 활성화 당시의 파일·그룹·이름·라벨로 각 룰을 다시 찾습니다. 일치하는 룰이 사라지거나(`alert_missing`) 여러 개가 되면(`alert_duplicate`) 해당 룰의 판정을 보류합니다. 삭제된 룰에 Pending이나 울림 기록이 전혀 없어도 0회로 집계하지 않습니다.
 
-`for`가 바뀐 룰도 보류합니다(`alert_for_changed`). 예를 들어 180초를 5초로 줄였다가 실험 중에 원복하면 부분 결과의 `configured_for_seconds`는 180이고, `evaluation_gaps`에 처음 변경된 시각(`timestamp`)과 변경값(`observed_for_seconds` = 5)이 남습니다. 같은 이름이라도 라벨로 구별되는 다른 룰은 계속 집계합니다. 이 비교는 실행 중 저장된 설정을 사용하며, 쿼리 식만 바뀐 경우는 감지하지 않습니다.
+`for`가 바뀐 룰도 보류합니다(`alert_for_changed`). 예를 들어 180초를 5초로 줄였다가 실험 중에 원복하면 부분 결과의 `configured_for_seconds`는 180이고, `evaluation_gaps`에 처음 변경된 시각(`timestamp`)과 변경값(`observed_for_seconds` = 5)이 남습니다.
+
+**알람 룰의 쿼리 식만 바꿨다가 원복해도** 해당 룰의 Pending과 울림 집계를 보류합니다(`alert_query_changed`). 예를 들어 라벨과 `for`를 유지한 채 임계값만 바꾸면 `evaluation_gaps`에 처음 변경된 리로드 시각이 남습니다. 같은 이름이라도 라벨로 구별되는 다른 룰은 계속 집계합니다. 집계 종료 이후의 리로드는 이전 실행에 영향을 주지 않습니다.
+
+`payments`는 활성화 및 리로드 시점에 Prometheus가 반환한 알람 쿼리의 SHA-256 해시(`query_sha256`)를 저장합니다. 원문은 저장하지 않습니다. 활성화 설정과 리로드 설정 중 한쪽에만 해시가 있으면 그 룰은 비교할 수 없어 보류합니다(`alert_query_unknown`). 양쪽 모두 해시가 없는 과거 기록은 기존 방식으로 집계합니다. 참조하는 기록 룰의 식만 바뀐 경우는 이 비교에 포함되지 않습니다.
 
 활성화 직후 룰 목록이나 마지막 리로드 시각 조회가 일시적으로 실패하면, `payments`는 같은 실험이 진행되는 동안 백그라운드에서 다시 조회합니다. 첫 기록을 남기기 전에 `payments`가 재시작돼도 다음 요청에서 복구를 시도합니다. Prometheus가 활성화 이후에 설정을 리로드했다면 이전 설정을 확정할 수 없어 `rule_snapshot_status`는 `unavailable`로 남습니다.
 

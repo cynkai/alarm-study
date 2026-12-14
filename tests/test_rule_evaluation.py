@@ -316,6 +316,65 @@ class ScopedResultTests(unittest.TestCase):
         self.assertIn("for가 0분 0초", text)
         self.assertIn("동일한 룰을 찾을 수 없", text)
 
+    def test_query_change_then_restore_keeps_same_name_control_and_first_reload(self):
+        edited = {**checkout_rule("edited"), "query_sha256": "a" * 64}
+        control = {**checkout_rule("control"), "query_sha256": edited["query_sha256"]}
+        original = [edited, control]
+        changed = [control, {**edited, "query_sha256": "b" * 64}]
+        history = {"reloads": (1015, 1020, 1030),
+                   "journal": [(1015, original), (1020, changed), (1030, original)]}
+        samples = [
+            alert_samples("CheckoutFailure", "pending", [1005, 1010, 1035, 1040], **edited["labels"]),
+            alert_samples("CheckoutFailure", "firing", [1015, 1045, 1050], **edited["labels"]),
+            alert_samples("CheckoutFailure", "pending", [1005, 1010], **control["labels"]),
+            alert_samples("CheckoutFailure", "firing", range(1015, 1060, 5), **control["labels"]),
+        ]
+        code, output, errors = self.result(original, {}, samples, **history)
+        self.assertEqual((code, errors), (1, ""))
+        report = json.loads(output)
+        self.assertEqual((report["schema_version"], report["evaluation_status"]), (2, "partial"))
+        rows = {r["labels"]["source"]: r for r in report["alerts"]}
+        row = rows["edited"]
+        self.assertEqual((row["configured_for_seconds"], row["evaluation_status"]), (10, "withheld"))
+        gap, = row["evaluation_gaps"]
+        self.assertEqual((gap["reason"], gap["timestamp"]), ("alert_query_changed", 1020))
+        for field in ("new_pending_count", "longest_new_pending_seconds", "new_firing_count", "firing_seconds"):
+            self.assertNotIn(field, row)
+        baseline = json.loads(self.result(original, {}, samples)[1])
+        self.assertEqual(rows["control"], next(r for r in baseline["alerts"] if r["labels"] == control["labels"]))
+        self.assertEqual((rows["control"]["new_firing_count"], rows["control"]["firing_seconds"]), (1, 45))
+        self.assertIn("쿼리 식", self.result(original, {}, samples, as_json=False, **history)[1])
+
+    def test_query_comparison_respects_legacy_captures_and_missing_evidence(self):
+        legacy = checkout_rule("edited")
+        known = {**legacy, "query_sha256": "a" * 64}
+        changed = {**known, "query_sha256": "b" * 64}
+        for rule in (legacy, known):
+            with self.subTest(rule=rule):
+                result = self.result([rule], {}, [], reloads=(1015, 1060), journal=[(1015, [rule]), (1060, [changed])])
+                self.assertEqual(result, self.result([rule], {}, []))
+
+        control = {**checkout_rule("control"), "query_sha256": known["query_sha256"]}
+        for before, after in ((legacy, known), (known, legacy)):
+            with self.subTest(before=before):
+                code, output, _ = self.result([before, control], {}, [], reloads=(1015,),
+                                              journal=[(1015, [after, control])])
+                self.assertEqual(code, 1)
+                rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+                self.assertEqual(rows["edited"]["evaluation_gaps"][0]["reason"], "alert_query_unknown")
+                self.assertEqual(rows["control"]["new_firing_count"], 0)
+
+    def test_query_only_change_of_quiet_rule_withholds_without_alert_samples(self):
+        rule = {**checkout_rule("quiet"), "query_sha256": "a" * 64}
+        late = {"event": "rule_dependencies", "run_id": "chosen", "ts": 1011, "reload_ts": 1009,
+                "rules": [{**rule, "query_sha256": "b" * 64}]}
+        code, output, errors = self.result([rule], {}, now=1010, reloads=(1009,), during_wait=[late])
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn('"source": "quiet"', errors)
+        self.assertIn("쿼리 식", errors)
+        self.assertEqual(self.result([rule], {}, [], now=1010, reloads=(1010,),
+                                     during_wait=[{**late, "reload_ts": 1010}])[0], 0)
+
     def test_missing_quiet_rule_needs_no_alert_samples_to_withhold(self):
         quiet = checkout_rule("quiet")
         for rules in ([], [checkout_rule("renamed")], [{**quiet, "group": "another"}], [{**quiet, "name": "Other"}]):

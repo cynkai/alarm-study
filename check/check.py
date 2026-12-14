@@ -261,6 +261,7 @@ class ObservationGap:
         "coverage", "restart", "unknown", "app_coverage", "app_restart",
         "traffic_silent", "traffic_unknown", "app_boundary", "rule_failure", "rule_coverage", "rule_boundary",
         "alert_ambiguous", "alert_unmatched", "alert_missing", "alert_duplicate", "alert_for_changed",
+        "alert_query_changed", "alert_query_unknown",
     ] = "coverage"
     group: str | None = None
     until: float | None = None
@@ -839,6 +840,7 @@ def alert_setting_gaps(snapshot, epochs, fault_on, observed_end):
     reloads = [(ts, epochs[ts]) for ts in sorted(epochs) if fault_on <= ts < observed_end]
     for rule in snapshot:
         key = alert_identity(rule)
+        original_query = rule.get("query_sha256")
         for epoch, graph in reloads:
             current = graph.get(key)
             if current is None:
@@ -848,6 +850,12 @@ def alert_setting_gaps(snapshot, epochs, fault_on, observed_end):
             if current["duration"] != rule["duration"]:
                 changes[key] = ObservationGap(epoch, "alert_for_changed", rule["group"],
                                               observed_for_seconds=current["duration"])
+                break
+            # Older runs have no query hashes on either side of a reload.
+            current_query = current.get("query_sha256")
+            if original_query != current_query:
+                reason = "alert_query_changed" if original_query and current_query else "alert_query_unknown"
+                changes[key] = ObservationGap(epoch, reason, rule["group"])
                 break
     return changes
 
@@ -884,6 +892,10 @@ def gap_message(gap):
         return f"{kst(gap.timestamp)} 리로드 후 파일·그룹·이름·라벨이 같은 룰이 여러 개입니다."
     if gap.reason == "alert_for_changed":
         return f"{kst(gap.timestamp)} 리로드로 for가 {fmt(gap.observed_for_seconds)}로 변경됐습니다."
+    if gap.reason == "alert_query_changed":
+        return f"{kst(gap.timestamp)} 리로드로 알람 룰의 쿼리 식이 변경됐습니다."
+    if gap.reason == "alert_query_unknown":
+        return f"{kst(gap.timestamp)} 리로드 전후의 쿼리 식 기록이 불완전해 변경 여부를 확인할 수 없습니다."
     if gap.reason in {"alert_ambiguous", "alert_unmatched"}:
         labels = json.dumps(gap.observed_labels, ensure_ascii=False, sort_keys=True)
         detail = "여러 룰과 일치함" if gap.reason == "alert_ambiguous" else "어느 룰과도 일치하지 않음"
