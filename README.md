@@ -144,7 +144,11 @@ docker compose run --rm -T check result --run RUN_ID --json
 
 일부 알람만 판정할 수 있으면 종료 코드 1과 함께 표준 출력에 부분 결과(`schema_version: 2`, `evaluation_status: "partial"`)를 반환합니다. 정상 행은 기존 집계 필드를 유지합니다. 보류한 행은 `evaluation_status: "withheld"`와 `evaluation_gaps`에 사유·그룹·수집 시각을 담고 횟수와 시간 필드를 생략합니다. 개별 실패를 확인한 경우 `evaluation_gaps[].rule`에 당시 룰 이름도 포함됩니다. 전체 판정을 보류할 때는 종료 코드 1과 함께 표준 오류에 사유를 쓰고 JSON 표준 출력은 비웁니다.
 
-같은 이름의 룰을 비교할 때는 각 룰에 `variant: fast`, `variant: slow`처럼 값이 다른 고정 라벨을 지정하세요. 텍스트와 JSON 모두 룰마다 한 행을 표시하며, JSON에서는 `labels`, `rule_file`, `rule_group`으로 구분합니다. 관측 라벨로 활성화 당시의 동명 룰 중 하나를 특정할 수 없으면 판정을 보류합니다.
+같은 이름의 룰을 비교할 때는 각 룰에 `variant: fast`, `variant: slow`처럼 값이 다른 고정 라벨을 지정하세요. 텍스트와 JSON 모두 룰마다 한 행을 표시하며, JSON에서는 `labels`, `rule_file`, `rule_group`으로 구분합니다.
+
+관측 라벨이 활성화 당시 여러 룰과 일치하면 해당 후보만 보류합니다(`alert_ambiguous`). 예를 들어 `team: pay`인 룰과 여기에 `tier: api`까지 지정한 룰이 있으면 두 라벨이 함께 관측된 기록은 어느 쪽에서 나왔는지 확정할 수 없습니다. 같은 이름이라도 `team: orders`인 룰은 계속 집계합니다.
+
+관측 라벨이 활성화 당시의 동명 룰 중 어느 것과도 일치하지 않으면 그 이름의 룰을 모두 보류합니다(`alert_unmatched`). 다른 이름의 룰은 별도로 판정합니다. 부분 결과의 `evaluation_gaps`에는 각 사유가 처음 관측된 시각(`timestamp`)과 당시 라벨(`observed_labels`)을 남깁니다.
 
 `payments`는 장애가 처음 활성화될 때 Prometheus에 로드된 룰의 이름·파일·그룹·라벨·`for`를 실행 ID와 함께 기록합니다. JSON의 `rule_snapshot_status`가 `captured`이면 `configured_for_seconds`는 그때의 `for`입니다. 실험 종료 후 룰을 리로드하고 처음으로 `check result --run RUN_ID`를 실행해도 당시 설정으로 조회됩니다. 실험 중에 룰을 바꾸면 이미 기록된 설정은 활성화 시점 값을 유지합니다. Pending과 울림은 Prometheus가 해당 기간의 시계열을 보존하는 동안 다시 집계할 수 있습니다.
 
