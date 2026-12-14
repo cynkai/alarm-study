@@ -287,6 +287,72 @@ class ScopedResultTests(unittest.TestCase):
                 code = check.result(run_id=run_id, as_json=as_json)
         return code, output.getvalue(), errors.getvalue()
 
+    def test_reload_then_restore_withholds_only_changed_or_missing_alerts(self):
+        changed, quiet, control = map(checkout_rule, ("changed", "quiet", "control"))
+        original = [changed, quiet, control]
+        edited = [control, {**changed, "duration": 0}]
+        samples = [
+            alert_samples("CheckoutFailure", "pending", [1005], **changed["labels"]),
+            alert_samples("CheckoutFailure", "firing", [1010, 1015], **changed["labels"]),
+            alert_samples("CheckoutFailure", "firing", [1010, 1015, 1020], **control["labels"]),
+        ]
+        history = {"reloads": (1008, 1020), "journal": [(1008, edited), (1020, original)]}
+        code, output, errors = self.result(original, {}, samples, **history)
+        self.assertEqual((code, errors), (1, ""))
+        report = json.loads(output)
+        self.assertEqual((report["schema_version"], report["evaluation_status"]), (2, "partial"))
+        rows = {r["labels"]["source"]: r for r in report["alerts"]}
+        for source, reason in (("changed", "alert_for_changed"), ("quiet", "alert_missing")):
+            row = rows[source]
+            self.assertEqual((row["evaluation_status"], row["configured_for_seconds"]), ("withheld", 10))
+            self.assertNotIn("new_firing_count", row)
+            self.assertNotIn("longest_new_pending_seconds", row)
+            gap, = row["evaluation_gaps"]
+            self.assertEqual((gap["reason"], gap["timestamp"]), (reason, 1008))
+        self.assertEqual(rows["changed"]["evaluation_gaps"][0]["observed_for_seconds"], 0)
+        self.assertEqual((rows["control"]["new_firing_count"], rows["control"]["firing_seconds"]), (1, 15))
+        code, text, _ = self.result(original, {}, samples, as_json=False, **history)
+        self.assertEqual(code, 1)
+        self.assertIn("for가 0분 0초", text)
+        self.assertIn("동일한 룰을 찾을 수 없", text)
+
+    def test_missing_quiet_rule_needs_no_alert_samples_to_withhold(self):
+        quiet = checkout_rule("quiet")
+        for rules in ([], [checkout_rule("renamed")], [{**quiet, "group": "another"}], [{**quiet, "name": "Other"}]):
+            with self.subTest(rules=rules):
+                code, output, errors = self.result([quiet], {}, reloads=(1010,), journal=[(1010, rules)])
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn("CheckoutFailure", errors)
+                self.assertIn('"source": "quiet"', errors)
+                self.assertIn("동일한 룰을 찾을 수 없", errors)
+
+    def test_duplicate_identity_after_reload_preserves_existing_failure_reason(self):
+        failed, control = checkout_rule("derived", RECORD), checkout_rule("control")
+        duplicated = [failed, {**failed, "duration": 60}, control]
+        code, output, _ = self.result([failed, control], {RECORD: 1010}, [],
+                                      reloads=(1020,), journal=[(1020, duplicated)])
+        self.assertEqual(code, 1)
+        rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+        gaps = rows["derived"]["evaluation_gaps"]
+        self.assertEqual([g["reason"] for g in gaps], ["rule_failure", "alert_duplicate"])
+        self.assertEqual(rows["control"]["new_firing_count"], 0)
+
+    def test_reload_time_limits_late_settings_to_observed_run(self):
+        changed, control = checkout_rule("changed"), checkout_rule("control")
+        event = {"event": "rule_dependencies", "run_id": "chosen", "ts": 1012, "reload_ts": 1009,
+                 "rules": [control, {**changed, "duration": 45}]}
+        late = [event, {**event, "ts": 1013, "reload_ts": 1010, "rules": []}]
+        code, output, _ = self.result([changed, control], {}, [], now=1010, reloads=(1009, 1010), during_wait=late)
+        self.assertEqual(code, 1)
+        rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+        self.assertEqual(rows["changed"]["evaluation_gaps"][0]["observed_for_seconds"], 45)
+        self.assertEqual(rows["control"]["new_firing_count"], 0)
+
+        foreign = {**event, "run_id": "other"}
+        actual = self.result([changed, control], {}, [], receipts=[foreign], reloads=(1008, 1009, 1060),
+                             journal=[(1008, [control, changed]), (1060, [])])
+        self.assertEqual(actual, self.result([changed, control], {}, []))
+
     def test_closing_scrape_includes_late_graph_effective_before_frozen_cutoff(self):
         orders, control = checkout_rule("orders"), checkout_rule("control")
         rewired = [checkout_rule("orders", RECORD), control]

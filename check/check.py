@@ -260,7 +260,7 @@ class ObservationGap:
     reason: Literal[
         "coverage", "restart", "unknown", "app_coverage", "app_restart",
         "traffic_silent", "traffic_unknown", "app_boundary", "rule_failure", "rule_coverage", "rule_boundary",
-        "alert_ambiguous", "alert_unmatched",
+        "alert_ambiguous", "alert_unmatched", "alert_missing", "alert_duplicate", "alert_for_changed",
     ] = "coverage"
     group: str | None = None
     until: float | None = None
@@ -269,6 +269,7 @@ class ObservationGap:
     reload_window: tuple[float, float] | None = field(default=None, compare=False)
     rule: str | None = None
     observed_labels: dict[str, str] | None = field(default=None, hash=False)
+    observed_for_seconds: float | None = None
 
     def report(self):
         data = {"reason": self.reason, "group": self.group, "timestamp": self.timestamp, "until": self.until}
@@ -276,6 +277,8 @@ class ObservationGap:
             data["rule"] = self.rule
         if self.observed_labels is not None:
             data["observed_labels"] = self.observed_labels
+        if self.observed_for_seconds is not None:
+            data["observed_for_seconds"] = self.observed_for_seconds
         return data
 
 
@@ -830,6 +833,25 @@ def alert_identity(rule):
     return rule["file"], rule["group"], rule["name"], tuple(sorted(rule["labels"].items()))
 
 
+def alert_setting_gaps(snapshot, epochs, fault_on, observed_end):
+    """Keep the first incompatible reload even if a later one restores the rule."""
+    changes = {}
+    reloads = [(ts, epochs[ts]) for ts in sorted(epochs) if fault_on <= ts < observed_end]
+    for rule in snapshot:
+        key = alert_identity(rule)
+        for epoch, graph in reloads:
+            current = graph.get(key)
+            if current is None:
+                reason = "alert_duplicate" if key in graph else "alert_missing"
+                changes[key] = ObservationGap(epoch, reason, rule["group"])
+                break
+            if current["duration"] != rule["duration"]:
+                changes[key] = ObservationGap(epoch, "alert_for_changed", rule["group"],
+                                              observed_for_seconds=current["duration"])
+                break
+    return changes
+
+
 def alert_evaluation_gaps(snapshot, epochs, gaps):
     """Use only dependency graphs that can describe the failed evaluations."""
     if not gaps:
@@ -856,6 +878,12 @@ def alert_evaluation_gaps(snapshot, epochs, gaps):
 
 
 def gap_message(gap):
+    if gap.reason == "alert_missing":
+        return f"{kst(gap.timestamp)} 리로드 후 활성화 당시와 동일한 룰을 찾을 수 없습니다."
+    if gap.reason == "alert_duplicate":
+        return f"{kst(gap.timestamp)} 리로드 후 파일·그룹·이름·라벨이 같은 룰이 여러 개입니다."
+    if gap.reason == "alert_for_changed":
+        return f"{kst(gap.timestamp)} 리로드로 for가 {fmt(gap.observed_for_seconds)}로 변경됐습니다."
     if gap.reason in {"alert_ambiguous", "alert_unmatched"}:
         labels = json.dumps(gap.observed_labels, ensure_ascii=False, sort_keys=True)
         detail = "여러 룰과 일치함" if gap.reason == "alert_ambiguous" else "어느 룰과도 일치하지 않음"
@@ -957,11 +985,14 @@ def alert_summary(rule, fault_on, observed_end):
     }
 
 
+def rule_title(name, labels, file, group):
+    return f"{name} {json.dumps(labels, ensure_ascii=False, sort_keys=True)} ({file} / {group})"
+
+
 def print_alert(alert, fault_on, total):
     title = alert["name"]
     if "labels" in alert:
-        labels = json.dumps(alert["labels"], ensure_ascii=False, sort_keys=True)
-        title += f" {labels} ({alert['rule_file']} / {alert['rule_group']})"
+        title = rule_title(title, alert["labels"], alert["rule_file"], alert["rule_group"])
         if not alert.get("new_pending_count") and alert["configured_for_seconds"] is not None:
             title += f" · 설정 for {fmt(alert['configured_for_seconds'])}"
     elif "observed_labels" in alert:
@@ -1128,15 +1159,22 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
                 epochs[epoch] = graph
     first_gaps = first_group_gaps(rule_gaps)
     global_gaps = [gap for gap in first_gaps if gap.group is None]
-    affected = alert_evaluation_gaps(snapshot or [], epochs, rule_gaps)
-    if global_gaps or (rule_gaps and all(alert_identity(rule) in affected for rule in (snapshot or []))):
+    rules = snapshot or []
+    affected = alert_evaluation_gaps(rules, epochs, rule_gaps)
+    changes = alert_setting_gaps(rules, epochs, fault_on, observed_end)
+    for key, change in changes.items():
+        affected[key] = (*affected.get(key, ()), change)
+    if global_gaps or ((rule_gaps or changes) and all(alert_identity(rule) in affected for rule in rules)):
         for gap in global_gaps or first_gaps:
             print(f"경고: {gap_message(gap)}", file=error_output)
+        if not global_gaps:
+            for (file, group, name, labels), gap in changes.items():
+                print(f"경고: {rule_title(name, dict(labels), file, group)}: {gap_message(gap)}", file=error_output)
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
     series = alert_history(baseline_start, observed_end)
-    alerts = summarize_rules(snapshot or [], series, fault_on, observed_end, affected, tuple(first_gaps))
+    alerts = summarize_rules(rules, series, fault_on, observed_end, affected, tuple(first_gaps))
     withheld = [alert for alert in alerts if alert.get("evaluation_status") == "withheld"]
     if withheld and len(withheld) == len(alerts):
         warnings = dict.fromkeys(
