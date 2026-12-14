@@ -112,6 +112,8 @@ docker compose run --rm check result
 
 장애 시작 뒤 새로 울린 횟수와 첫 알람까지 걸린 시간을 보여 줍니다. 장애 전부터 이어진 울림도 구분해서 표시하고, 장애 중 울린 시간에는 그 겹치는 구간을 포함합니다. 장애 전 10분 동안의 Pending은 따로 표시합니다.
 
+Pending은 같은 룰에서도 `instance`, `endpoint` 등 관측 라벨 조합별로 연속된 구간을 셉니다. 예를 들어 `for: 30s`인 룰에서 앱 두 대가 15초씩 번갈아 대기하면 Pending은 2회, 최장 15초입니다. 장애 전부터 한 앱이 대기 중이어도 장애 후 다른 앱에서 시작한 Pending은 새로 셉니다. 울림 횟수와 시간은 룰 단위로 계산하므로 여러 앱이 동시에 울린 구간은 한 번만 셉니다.
+
 중간 결과는 명령을 실행한 시각까지, 조기 해제한 실험은 해제 시각까지 계산합니다. 장애 전 10분부터 집계 종료 직전까지 Prometheus 자체 수집과 `app` 수집을 확인합니다. 수집 실패, 30초를 초과한 수집 공백, 프로세스 재시작을 발견하면 알람 판정을 보류합니다. 재시작이 두 수집 사이에 끝나 `up`이 계속 1이어도 프로세스 시작 시각을 대조합니다. 새 프로세스의 시작 시각이 이전 프로세스의 마지막 수집보다 이르게 기록되면, 그 마지막 수집과 새 프로세스의 첫 수집 사이를 재시작 구간으로 봅니다.
 
 집계 종료 시각부터 30초 이내에 기존 `app` 타깃마다 `up`, 프로세스 시작 시각, 요청 카운터가 한 번의 정상 수집에 함께 기록돼야 합니다. 종료 후 새로 등장한 타깃의 기록으로 이전 타깃의 공백을 채우지 않습니다. `instance`가 같아도 다른 타깃 라벨이 다르면 별도로 확인합니다.
@@ -138,7 +140,7 @@ docker compose run --rm -T check result --json > result.json
 docker compose run --rm -T check result --run RUN_ID --json
 ```
 
-전체 판정이 가능하면 종료 코드는 0이고 기존 JSON 형식(`schema_version: 1`)을 사용합니다. `status`는 `in_progress` 또는 `complete`이며, `observed_seconds`는 실제 집계 구간입니다. `alerts`에는 룰별 새 울림 횟수와 울린 시간, Pending 횟수와 최장 시간이 들어갑니다. 한 룰이 여러 인스턴스에서 동시에 울리면 겹친 시간은 한 번만 셉니다. `_ts`로 끝나는 필드는 Unix 타임스탬프(초)이고, 새 울림이 없으면 `first_new_firing_ts`는 `null`입니다.
+전체 판정이 가능하면 종료 코드는 0이고 기존 JSON 형식(`schema_version: 1`)을 사용합니다. `status`는 `in_progress` 또는 `complete`이며, `observed_seconds`는 실제 집계 구간입니다. `alerts`에는 룰별 새 울림 횟수와 울린 시간, 장애 전과 장애 중에 시작한 Pending 횟수(`baseline_pending_count`, `new_pending_count`)와 장애 중 새로 시작한 Pending의 최장 시간(`longest_new_pending_seconds`)이 들어갑니다. `_ts`로 끝나는 필드는 Unix 타임스탬프(초)이고, 새 울림이 없으면 `first_new_firing_ts`는 `null`입니다.
 
 일부 알람만 판정할 수 있으면 종료 코드 1과 함께 표준 출력에 부분 결과(`schema_version: 2`, `evaluation_status: "partial"`)를 반환합니다. 정상 행은 기존 집계 필드를 유지합니다. 보류한 행은 `evaluation_status: "withheld"`와 `evaluation_gaps`에 사유·그룹·수집 시각을 담고 횟수와 시간 필드를 생략합니다. 개별 실패를 확인한 경우 `evaluation_gaps[].rule`에 당시 룰 이름도 포함됩니다. 전체 판정을 보류할 때는 종료 코드 1과 함께 표준 오류에 사유를 쓰고 JSON 표준 출력은 비웁니다.
 

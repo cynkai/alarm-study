@@ -390,6 +390,45 @@ class ResultTests(unittest.TestCase):
             {"result": history},
         ], as_json=as_json)
 
+    def test_pending_does_not_bridge_instances_when_one_hands_off_to_another(self):
+        rules = [recorded_rule("Checkout", 30)]
+        history = [
+            series("Checkout", "pending", [1000, 1005, 1010], instance="east"),
+            series("Checkout", "pending", [1015, 1020, 1025], instance="west"),
+        ]
+        code, output, _ = self.run_rule_report(rules, history)
+        self.assertEqual(code, 0)
+        row, = json.loads(output)["alerts"]
+        self.assertEqual((row["new_pending_count"], row["longest_new_pending_seconds"]), (2, 15))
+        self.assertEqual(row["new_firing_count"], 0)
+        code, output, _ = self.run_rule_report(rules, history, as_json=False)
+        self.assertEqual(code, 0)
+        self.assertIn("Pending 2회 · 가장 길게 0분 15초 (설정 for 0분 30초)", output)
+
+    def test_overlapping_pending_counts_each_label_set_across_fault_start(self):
+        history = [
+            series("Checkout", "pending", [990, 995, 1000], instance="east", endpoint="/pay"),
+            series("Checkout", "pending", [995, 1000, 1005], instance="east", endpoint="/stock"),
+            series("Checkout", "pending", [1000, 1005], instance="west", endpoint="/pay"),
+            series("Checkout", "pending", [1005, 1010, 1015], instance="west", endpoint="/stock"),
+        ]
+        code, output, _ = self.run_rule_report([recorded_rule("Checkout", 30)], history)
+        self.assertEqual(code, 0)
+        row, = json.loads(output)["alerts"]
+        self.assertEqual((row["baseline_pending_count"], row["new_pending_count"],
+                          row["longest_new_pending_seconds"]), (2, 2, 15))
+
+    def test_pending_joins_pages_by_label_values_and_clips_the_last_sample(self):
+        first = series("Checkout", "pending", [1000, 1005], instance="east", endpoint="/pay")
+        last = series("Checkout", "pending", [1010, 1015], endpoint="/pay", instance="east")
+        with (
+            patch.object(check, "MAX_POINTS_PER_QUERY", 2),
+            patch.object(check, "api", side_effect=[{"result": [first]}, {"result": [last, last]}]),
+        ):
+            history = check.alert_history(1000, 1017.5)
+            row, = check.summarize_rules([recorded_rule("Checkout", 30)], history, 1000, 1017.5)
+        self.assertEqual((row["new_pending_count"], row["longest_new_pending_seconds"]), (1, 17.5))
+
     def test_same_name_reports_each_rules_pending_firing_and_hold(self):
         name = "CheckoutFault"
         fast = {"variant": "fast", "owner": "payments"}

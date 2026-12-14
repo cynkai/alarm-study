@@ -796,7 +796,8 @@ class RuleObservations:
     file: str | None = None
     group: str | None = None
     gaps: tuple[ObservationGap, ...] = ()
-    times: dict[str, set[float]] = field(default_factory=dict)
+    firing_times: set[float] = field(default_factory=set)
+    pending_by_labels: dict[frozenset[tuple[str, str]], set[float]] = field(default_factory=dict)
 
     def matches(self, observed: dict[str, str]) -> bool:
         # Templates are expanded by Prometheus. Only literal output labels can rule out a match.
@@ -866,6 +867,7 @@ def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gap
         metric = row["metric"]
         name = metric["alertname"]
         labels = {k: v for k, v in metric.items() if k not in ALERT_SERIES_LABELS}
+        label_set = frozenset(labels.items())
         if name in by_name:
             candidates = [rule for rule in by_name[name] if rule.matches(labels)]
             if len(candidates) != 1:
@@ -879,11 +881,15 @@ def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gap
             owner = candidates[0]
         else:
             # Without a recorded definition, expression labels cannot be distinguished from rule labels.
-            key = (name, tuple(sorted(labels.items())))
+            key = (name, label_set)
             if key not in historical:
                 historical[key] = RuleObservations(name, labels, gaps=gaps)
             owner = historical[key]
-        owner.times.setdefault(metric["alertstate"], set()).update(ticks)
+        # Each label set must satisfy the rule's for duration independently.
+        if metric["alertstate"] == "pending":
+            owner.pending_by_labels.setdefault(label_set, set()).update(ticks)
+        elif metric["alertstate"] == "firing":
+            owner.firing_times.update(ticks)
 
     rows = [r for variants in by_name.values() for r in variants] + list(historical.values())
     reports = []
@@ -910,8 +916,8 @@ def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gap
 
 
 def alert_summary(rule, fault_on, observed_end):
-    fire = episodes(rule.times.get("firing", ()))
-    pend = episodes(rule.times.get("pending", ()))
+    fire = episodes(rule.firing_times)
+    pend = [episode for times in rule.pending_by_labels.values() for episode in episodes(times)]
     before = [e for e in fire if e[0] < fault_on]
     during = [e for e in fire if fault_on <= e[0] < observed_end]
     pend_during = [e for e in pend if fault_on <= e[0] < observed_end]
