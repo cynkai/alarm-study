@@ -154,6 +154,20 @@ class RuleEvidenceTests(unittest.TestCase):
                 self.assertEqual(scan.call_count, 2)
 
     @unittest.skipIf(payments is None, "journal writes require Flask and POSIX file locking")
+    def test_healthy_counter_scrape_reports_reload_without_fetching_rule_inventory(self):
+        epochs = []
+        with (
+            patch.object(payments, "load_state", side_effect=[{"run_id": "run", "end": 120}, None]),
+            patch.object(payments.time, "time", return_value=101),
+            patch.object(payments.time, "sleep"),
+            patch.object(evidence, "read_counters", return_value=(101, {GROUP: START}, 101.1)),
+            patch.object(evidence.urllib.request, "urlopen") as inventory,
+        ):
+            payments.watch_rule_failures("run", 90, epochs.append)
+        self.assertEqual(epochs, [START.epoch])
+        inventory.assert_not_called()
+
+    @unittest.skipIf(payments is None, "journal writes require Flask and POSIX file locking")
     def test_run_fence_rechecked_after_slow_probe_and_no_duplicate_activation(self):
         details = {"event": "rule_failures", "group": GROUP, "reload_ts": 12, "first_failure": 5, "last_failure": 5, "rules": ["bad"]}
         for replaced in (False, True):
@@ -175,7 +189,7 @@ class RuleEvidenceTests(unittest.TestCase):
                     patch.object(payments.time, "sleep", side_effect=lambda _: state.unlink()),
                     patch.object(evidence, "observe", side_effect=observe),
                 ):
-                    payments.watch_rule_failures("old", 90)
+                    payments.watch_rule_failures("old", 90, lambda epoch: None)
                 events = list(map(json.loads, log.read_text().splitlines()))
                 self.assertEqual([r["event"] for r in events], ["on"] if replaced else ["on", "rule_failures"])
                 if not replaced:

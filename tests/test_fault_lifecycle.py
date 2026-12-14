@@ -390,7 +390,8 @@ class PaymentsLifecycleTests(LifecycleFixture):
             return self.prometheus_response(url, timeout)
 
         self.rules_api.side_effect = response
-        with patch.object(payments.time, "sleep", side_effect=tick), self.assertLogs(payments.app.logger):
+        with patch.object(payments, "Event") as wake, self.assertLogs(payments.app.logger):
+            wake.return_value.wait.side_effect = tick
             self.watch(run, 1000, 900)
         captures = [r for r in map(json.loads, self.log.read_text().splitlines()) if "reload_ts" in r]
         self.assertEqual([(r["event"], r["reload_ts"]) for r in captures],
@@ -401,6 +402,48 @@ class PaymentsLifecycleTests(LifecycleFixture):
                          [hashlib.sha256(q).hexdigest() for q in (b"requests", b"rec", b"requests")])
         for capture in captures:
             self.assertNotIn("query", capture["rules"][0])
+
+    def test_counter_observer_wakes_capture_for_brief_change_and_retries_failed_read(self):
+        alert = {"type": "alerting", "name": "Checkout", "query": "requests", "duration": 6}
+        self.rules["data"]["groups"] = [{"name": "alerts", "file": "/a", "rules": [alert]}]
+        for query in ("requests", "errors"):
+            self.parsed[query] = {"type": "vectorSelector", "matchers": [
+                {"name": "__name__", "type": "=", "value": query}]}
+        run = self.start()
+        payments.active_parts("/pay")
+        self.run_worker()
+
+        def response(url, timeout):
+            if "/api/v1/rules?" in url and self.clock.return_value == 1001:
+                raise TimeoutError("first inventory read failed")
+            return self.prometheus_response(url, timeout)
+
+        wake = threading.Event()
+
+        def sample(timeout):
+            self.assertFalse(wake.is_set())
+            observe_epoch = self.threads.call_args.kwargs["args"][2]
+            self.clock.return_value += 1
+            now = self.clock.return_value
+            if now == 1004:
+                observe_epoch(1002.75)
+                self.assertFalse(wake.is_set())  # The restored epoch was already saved.
+                fault.stop()
+                return
+            epoch = 1000.75 if now < 1003 else 1002.75
+            alert["query"] = "errors" if now < 1003 else "requests"
+            self.metrics = (f"prometheus_config_last_reload_success_timestamp_seconds {epoch}\n"
+                            "prometheus_config_last_reload_successful 1\n").encode()
+            observe_epoch(epoch)
+            self.assertTrue(wake.is_set())
+
+        self.rules_api.side_effect = response
+        with patch.object(payments, "Event", return_value=wake), patch.object(wake, "wait", side_effect=sample):
+            self.watch(run, 1000, 900)
+        captures = [r for r in map(json.loads, self.log.read_text().splitlines()) if "reload_ts" in r]
+        self.assertEqual([r["reload_ts"] for r in captures], [900, 1000.75, 1002.75])
+        self.assertEqual([r["rules"][0]["query_sha256"] for r in captures],
+                         [hashlib.sha256(q).hexdigest() for q in (b"requests", b"errors", b"requests")])
 
     def test_restart_resumes_the_latest_epoch_once_and_late_workers_cannot_append(self):
         run = self.start()

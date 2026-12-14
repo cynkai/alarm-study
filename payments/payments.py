@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 from functools import cache
 from http.client import HTTPException
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 from flask import Flask, jsonify, request
 
@@ -284,12 +284,21 @@ def save_rule_event(run_id: str, activated_at: float, details: dict) -> bool:
 
 
 def watch_rule_dependencies(run_id: str, activated_at: float, previous_reload: float) -> None:
+    reloaded = Event()
+
+    def observe_epoch(epoch: float) -> None:
+        # Keep signalling on subsequent samples until a snapshot is actually saved.
+        if epoch > previous_reload:
+            reloaded.set()
+
     try:
-        Thread(target=watch_rule_failures, args=(run_id, activated_at), daemon=True).start()
+        Thread(target=watch_rule_failures, args=(run_id, activated_at, observe_epoch), daemon=True).start()
     except RuntimeError as error:
         app.logger.warning("룰별 실패 기록을 시작하지 못함: %s", error)
     while True:
-        time.sleep(RELOAD_POLL_SECONDS)
+        # Fall back to polling if the counter observer is unavailable or sees no groups.
+        reloaded.wait(RELOAD_POLL_SECONDS)
+        reloaded.clear()
         state = load_state()
         if not state or state.get("run_id") != run_id or time.time() >= state["end"]:
             return
@@ -307,7 +316,7 @@ def watch_rule_dependencies(run_id: str, activated_at: float, previous_reload: f
         previous_reload = current
 
 
-def watch_rule_failures(run_id: str, activated_at: float) -> None:
+def watch_rule_failures(run_id: str, activated_at: float, observe_epoch) -> None:
     checkpoints = {}
     while True:
         state = load_state()
@@ -318,6 +327,9 @@ def watch_rule_failures(run_id: str, activated_at: float) -> None:
         except (OSError, HTTPException, ValueError, OverflowError, KeyError, TypeError):
             checkpoints = {}
         else:
+            if checkpoints:
+                # All groups in this scrape share the same successful reload timestamp.
+                observe_epoch(next(iter(checkpoints.values())).group.epoch)
             for details in events:
                 if not save_rule_event(run_id, activated_at, details):
                     return
