@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from functools import cache
 from http.client import HTTPException
 from threading import Event, Lock, Thread
@@ -136,7 +137,38 @@ def query_selectors(node: dict):
         yield from query_selectors(child)
 
 
+@dataclass
+class RuleProducer:
+    group: str
+    name: str
+    labels: dict[str, str]
+    query: str | None
+    duration: float | None = None
+    keep_firing_for: float = 0
+
+    def outputs(self):
+        if self.duration is None:
+            yield {**self.labels, "__name__": self.name}
+            return
+        # Template values and expression labels cannot exclude a possible alert instance.
+        fixed = {key: value for key, value in self.labels.items() if "{{" not in value}
+        fixed["alertname"] = self.name
+        yield {**fixed, "__name__": "ALERTS_FOR_STATE"}
+        for state in ("pending", "firing"):
+            yield {**fixed, "__name__": "ALERTS", "alertstate": state}
+
+    def digest(self) -> bytes:
+        definition = [self.group, self.name, self.labels, self.query, self.duration, self.keep_firing_for]
+        return hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).digest()
+
+
 def add_evaluation_groups(alerts, producers):
+    outputs = {}
+    for index, producer in enumerate(producers):
+        for labels in producer.outputs():
+            outputs.setdefault(labels["__name__"], []).append((index, labels))
+    digests = [producer.digest() for producer in producers]
+
     @cache
     def inputs(query):
         if not isinstance(query, str) or not query:
@@ -147,37 +179,43 @@ def add_evaluation_groups(alerts, producers):
                 parsed = json.load(response)
             if parsed["status"] == "success":
                 matched = set()
+                reads_alerts = False
                 for matchers in query_selectors(parsed["data"]):
-                    for metric in ("ALERTS", "ALERTS_FOR_STATE"):
-                        if all(could_match(m, {"__name__": metric}) for m in matchers):
-                            return None
-                    for labels, group_key, upstream in producers:
-                        if all(could_match(m, labels) for m in matchers):
-                            matched.add((group_key, labels["__name__"], upstream))
-                return matched
+                    for metric, candidates in outputs.items():
+                        if not all(could_match(m, {"__name__": metric}) for m in matchers):
+                            continue
+                        reads_alerts |= metric in ("ALERTS", "ALERTS_FOR_STATE")
+                        for index, labels in candidates:
+                            if all(could_match(m, labels) for m in matchers):
+                                matched.add(index)
+                return matched, reads_alerts
         except (OSError, HTTPException, KeyError, TypeError, ValueError, RecursionError):
             pass
         return None
 
     for alert, own_group, expression in alerts:
-        # A template query can change an alert instance's labels independently of the main expression.
-        if any("{{" in value and "query" in value for value in alert["labels"].values()):
-            continue
         rules_by_group = {own_group: {alert["name"]}}
         queries = [expression]
-        visited = set()
+        sources = set()
+        reads_alerts = False
         while queries:
-            query = queries.pop()
-            if query in visited:
-                continue
-            visited.add(query)
-            matched = inputs(query)
-            if matched is None:
+            result = inputs(queries.pop())
+            if result is None:
                 break  # Preserve the alert settings, but do not claim proven independence.
-            for group_key, name, upstream in matched:
-                rules_by_group.setdefault(group_key, set()).add(name)
-                queries.append(upstream)
+            matched, synthetic = result
+            reads_alerts |= synthetic
+            for index in matched - sources:
+                upstream = producers[index]
+                rules_by_group.setdefault(upstream.group, set()).add(upstream.name)
+                queries.append(upstream.query)
+            sources.update(matched)
         else:
+            # Hash each reachable definition once, independent of rule order and cycles.
+            combined = b"".join(sorted(digests[i] for i in sources))
+            alert["inputs_sha256"] = hashlib.sha256(combined).hexdigest()
+            if reads_alerts:
+                # Synthetic series can outlive the emitting rule. Keep failure attribution conservative.
+                continue
             alert["evaluation_groups"] = sorted(rules_by_group)
             alert["evaluation_rules"] = {group: sorted(rules_by_group[group]) for group in alert["evaluation_groups"]}
 
@@ -210,7 +248,7 @@ def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
                     raise ValueError("invalid rule labels")
                 if rule["type"] == "recording":
                     # The rules API returns effective labels after group/rule overrides.
-                    producers.append(({**labels, "__name__": name}, group_key, query))
+                    producers.append(RuleProducer(group_key, name, labels, query))
                     continue
                 duration = rule["duration"]
                 if rule["type"] != "alerting":
@@ -221,6 +259,10 @@ def rule_snapshot(cutoff: float) -> tuple[float, list[dict]] | None:
                 if query is not None:
                     # Compare the expression Prometheus loaded without copying PromQL into fault.log.
                     alert["query_sha256"] = hashlib.sha256(query.encode()).hexdigest()
+                # A label template can read additional series outside the main expression.
+                if any("{{" in value and "query" in value for value in labels.values()):
+                    query = None
+                producers.append(RuleProducer(group_key, name, labels, query, duration, rule.get("keepFiringFor", 0)))
                 alerts.append((alert, group_key, query))
         add_evaluation_groups(alerts, producers)
         # A delayed worker may already be seeing the next rule configuration.

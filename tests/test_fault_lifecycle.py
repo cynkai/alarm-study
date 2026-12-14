@@ -230,6 +230,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
         self.assertEqual(snapshots[run], [
             {"file": "shop.yml", "group": "shop", "name": "Checkout", "duration": hold, "labels": {"variant": label},
              "query_sha256": hashlib.sha256(b"up").hexdigest(),
+             "inputs_sha256": hashlib.sha256(b"").hexdigest(),
              "evaluation_groups": ["/etc/prometheus/rules/shop.yml;shop"],
              "evaluation_rules": {"/etc/prometheus/rules/shop.yml;shop": ["Checkout"]}}
             for label, hold in (("fast", 20), ("slow", 180))
@@ -335,6 +336,80 @@ class PaymentsLifecycleTests(LifecycleFixture):
             with self.subTest(rule=rule["name"]):
                 expected = ["alerts", *cases[rule["name"]]]
                 self.assertEqual(rule["evaluation_groups"], sorted("/r;" + group for group in expected))
+
+    def test_input_hashes_follow_only_matching_recording_and_alert_variants(self):
+        def select(metric, **labels):
+            return {"type": "vectorSelector", "matchers": [
+                {"name": key, "type": "=", "value": value} for key, value in {"__name__": metric, **labels}.items()]}
+
+        self.parsed = {
+            "raw": select("raw"), "changed_raw": select("changed_raw"),
+            "east": select("errors", zone="east"), "west": select("errors", zone="west"),
+            "alias": select("alias"), "all_zones": select("errors"),
+            "firing": select("ALERTS", alertname="Shared", variant="fast", alertstate="firing"),
+            "pending": select("ALERTS", alertname="Shared", variant="slow", alertstate="pending"),
+            "held": select("ALERTS_FOR_STATE", alertname="Shared", variant="fast"),
+        }
+        east, west = [{"type": "recording", "name": "errors", "labels": {"zone": zone}, "query": "raw"}
+                      for zone in ("east", "west")]
+        fast, slow = [{"type": "alerting", "name": "Shared", "labels": {"variant": variant},
+                       "duration": 5, "query": "raw"} for variant in ("fast", "slow")]
+        consumers = ("east", "west", "alias", "all_zones", "firing", "pending", "held")
+        rules = [east, west, {"type": "recording", "name": "alias", "query": "east"}, fast, slow]
+        rules.extend({"type": "alerting", "name": name, "query": name, "duration": 0} for name in consumers)
+        self.rules["data"]["groups"] = [{"file": "/shop", "name": "shared", "rules": rules}]
+
+        def hashes():
+            _, alerts = payments.rule_snapshot(1000)
+            self.assertNotIn("changed_raw", json.dumps(alerts))
+            return {r["name"]: r["inputs_sha256"] for r in alerts if r["name"] in consumers}
+
+        original = hashes()
+        rules.reverse()
+        self.assertEqual(hashes(), original)
+        for producer, affected in ((east, {"east", "alias", "all_zones"}), (fast, {"firing", "held"})):
+            with self.subTest(producer=producer["name"]):
+                producer["query"] = "changed_raw"
+                changed = hashes()
+                self.assertEqual({k for k in consumers if changed[k] != original[k]}, affected)
+                producer["query"] = "raw"
+                self.assertEqual(hashes(), original)
+
+        rules.remove(east)
+        removed = hashes()
+        self.assertEqual(removed["east"], hashlib.sha256(b"").hexdigest())
+        self.assertNotEqual(removed["alias"], original["alias"])
+        self.assertEqual(removed["west"], original["west"])
+
+        fast["labels"]["variant"] = "{{ $labels.variant }}"
+        dynamic = hashes()
+        fast["query"] = "changed_raw"
+        changed = hashes()
+        for name in ("firing", "pending", "held"):
+            self.assertNotEqual(changed[name], dynamic[name])
+
+    def test_recorded_alert_state_tracks_source_timing_without_narrowing_failure_scope(self):
+        source = {"type": "alerting", "name": "Source", "query": "up", "duration": 5}
+        self.rules["data"]["groups"] = [{"file": "/shop", "name": "alerts", "rules": [
+            source, {"type": "recording", "name": "state", "query": "source_state"},
+            {"type": "alerting", "name": "Consumer", "query": "state", "duration": 0},
+        ]}]
+        self.parsed = {metric: {"type": "vectorSelector", "matchers": [
+            {"name": "__name__", "type": "=", "value": metric}]} for metric in ("up", "state")}
+        self.parsed["source_state"] = {"type": "matrixSelector", "matchers": [
+            {"name": "__name__", "type": "=", "value": "ALERTS"},
+            {"name": "alertname", "type": "=", "value": "Source"},
+        ]}
+
+        def consumer_hash():
+            _, (_, consumer) = payments.rule_snapshot(1000)
+            self.assertNotIn("evaluation_groups", consumer)
+            return consumer["inputs_sha256"]
+
+        original = consumer_hash()
+        for field in ("duration", "keepFiringFor"):
+            with self.subTest(field=field), patch.dict(source, {field: 30}):
+                self.assertNotEqual(consumer_hash(), original)
 
     def test_two_recording_rules_in_one_group_are_tracked_by_name(self):
         self.rules["data"]["groups"] = [{"file": "/r", "name": "shared", "rules": [
