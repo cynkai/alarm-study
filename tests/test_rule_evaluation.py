@@ -345,6 +345,32 @@ class ScopedResultTests(unittest.TestCase):
         self.assertEqual((rows["control"]["new_firing_count"], rows["control"]["firing_seconds"]), (1, 45))
         self.assertIn("쿼리 식", self.result(original, {}, samples, as_json=False, **history)[1])
 
+    def test_upstream_change_then_restore_withholds_only_the_consumer(self):
+        consumer = {**checkout_rule("derived", RECORD), "query_sha256": "a" * 64, "inputs_sha256": "b" * 64}
+        control = {**consumer, "labels": {"source": "control"}, "inputs_sha256": "c" * 64}
+        original = [consumer, control]
+        samples = [alert_samples("CheckoutFailure", "firing", [1005, 1010, 1030], **consumer["labels"]),
+                   alert_samples("CheckoutFailure", "firing", range(1005, 1060, 5), **control["labels"])]
+        baseline = json.loads(self.result(original, {}, samples)[1])
+        for fingerprint, reason in (("d" * 64, "alert_inputs_changed"), (None, "alert_inputs_unknown")):
+            with self.subTest(reason=reason):
+                reloaded = {**consumer, "inputs_sha256": fingerprint}
+                if fingerprint is None:
+                    del reloaded["inputs_sha256"]
+                history = {"reloads": (1015, 1025), "journal": [(1015, [control, reloaded]), (1025, original)]}
+                code, output, errors = self.result(original, {}, samples, **history)
+                self.assertEqual((code, errors), (1, ""))
+                report = json.loads(output)
+                self.assertEqual((report["schema_version"], report["evaluation_status"]), (2, "partial"))
+                rows = {row["labels"]["source"]: row for row in report["alerts"]}
+                self.assertEqual(rows["control"], next(r for r in baseline["alerts"] if r["labels"] == control["labels"]))
+                withheld = rows["derived"]
+                gap, = withheld["evaluation_gaps"]
+                self.assertEqual((gap["reason"], gap["timestamp"]), (reason, 1015))
+                self.assertFalse({"new_pending_count", "new_firing_count", "firing_seconds"} & withheld.keys())
+                self.assertIn("참조", self.result(original, {}, samples, as_json=False, **history)[1])
+                self.assertEqual(self.result(original, {}, samples, now=1015, **history)[0], 0)
+
     def test_query_comparison_respects_legacy_captures_and_missing_evidence(self):
         legacy = checkout_rule("edited")
         known = {**legacy, "query_sha256": "a" * 64}
