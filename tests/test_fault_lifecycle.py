@@ -322,7 +322,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
         groups = self.rules["data"]["groups"]
         for group, value in (("east", "east"), ("eu", "europe"), ("empty", ""), ("inherited", None)):
             labels = {} if value is None else {"zone": value}
-            groups.append({"file": "/r", "name": group, "rules": [
+            groups.append({"file": "/r", "name": group, "interval": 1, "rules": [
                 {"type": "recording", "name": "rec", "query": "source", "labels": labels},
             ]})
         groups.append({"file": "/r", "name": "alias", "rules": [
@@ -336,6 +336,12 @@ class PaymentsLifecycleTests(LifecycleFixture):
             with self.subTest(rule=rule["name"]):
                 expected = ["alerts", *cases[rule["name"]]]
                 self.assertEqual(rule["evaluation_groups"], sorted("/r;" + group for group in expected))
+
+        original = {r["name"]: r["inputs_sha256"] for r in rules}
+        groups[0]["interval"] = 10  # Only the east producer changes, including through east_record.
+        _, reloaded = payments.rule_snapshot(1000)
+        changed = {r["name"] for r in reloaded if r["inputs_sha256"] != original[r["name"]]}
+        self.assertEqual(changed, {"east", "nonempty", "both", "chain"})
 
     def test_input_hashes_follow_only_matching_recording_and_alert_variants(self):
         def select(metric, **labels):
@@ -389,7 +395,7 @@ class PaymentsLifecycleTests(LifecycleFixture):
             self.assertNotEqual(changed[name], dynamic[name])
 
     def test_recorded_alert_state_tracks_source_timing_without_narrowing_failure_scope(self):
-        source = {"type": "alerting", "name": "Source", "query": "up", "duration": 5}
+        source = {"type": "alerting", "name": "Source", "query": "up", "duration": 5, "keepFiringFor": 0}
         self.rules["data"]["groups"] = [{"file": "/shop", "name": "alerts", "rules": [
             source, {"type": "recording", "name": "state", "query": "source_state"},
             {"type": "alerting", "name": "Consumer", "query": "state", "duration": 0},
@@ -432,9 +438,10 @@ class PaymentsLifecycleTests(LifecycleFixture):
         })
 
     def test_watcher_records_changed_and_restored_graphs_under_their_validated_reload_epochs(self):
-        alert = {"type": "alerting", "name": "Checkout", "query": "requests", "duration": 3}
+        alert = {"type": "alerting", "name": "Checkout", "query": "requests", "duration": 3, "keepFiringFor": 0}
+        group = {"name": "alerts", "file": "/a", "rules": [alert], "interval": 1}
         self.rules["data"]["groups"] = [
-            {"name": "alerts", "file": "/a", "rules": [alert]},
+            group,
             {"name": "record", "file": "/r", "rules": [{"name": "rec", "type": "recording", "query": "requests"}]},
         ]
         for name in ("requests", "rec"):
@@ -453,9 +460,13 @@ class PaymentsLifecycleTests(LifecycleFixture):
             if now == 1008:
                 epoch(1007)
                 alert["query"] = "rec"
+                alert["keepFiringFor"] = 30
+                group["interval"] = 2.5
             if now == 1016:
                 epoch(1015)
                 alert["query"] = "requests"
+                alert["keepFiringFor"] = 0
+                group["interval"] = 1
             if now >= 1024:
                 fault.stop()
 
@@ -475,6 +486,8 @@ class PaymentsLifecycleTests(LifecycleFixture):
                          [["/a;alerts"], ["/a;alerts", "/r;record"], ["/a;alerts"]])
         self.assertEqual([r["rules"][0]["query_sha256"] for r in captures],
                          [hashlib.sha256(q).hexdigest() for q in (b"requests", b"rec", b"requests")])
+        self.assertEqual([r["rules"][0]["keep_firing_for"] for r in captures], [0, 30, 0])
+        self.assertEqual([r["rules"][0]["interval"] for r in captures], [1, 2.5, 1])
         for capture in captures:
             self.assertNotIn("query", capture["rules"][0])
 
@@ -748,6 +761,17 @@ class PaymentsLifecycleTests(LifecycleFixture):
                 self.assertEqual(len(workers), 1)
                 self.assertFalse(workers[0].is_alive())
                 self.assertEqual(self.transitions().count(("rule_snapshot", run)), int(action == "active"))
+
+    def test_invalid_alert_hold_or_group_interval_rejects_the_snapshot(self):
+        rule = {"type": "alerting", "name": "Checkout", "duration": 0}
+        group = {"name": "shop", "file": "shop.yml", "rules": [rule]}
+        self.rules["data"]["groups"] = [group]
+        invalid = (None, True, -1, float("inf"), float("nan"))
+        for target, field, values in ((rule, "keepFiringFor", invalid), (group, "interval", (*invalid, 0))):
+            for value in values:
+                with self.subTest(field=field, value=value), patch.dict(target, {field: value}):
+                    with self.assertLogs(payments.app.logger, level="WARNING"):
+                        self.assertIsNone(payments.rule_snapshot(1000))
 
     def test_invalid_response_cannot_be_recorded_as_empty_or_partial(self) -> None:
         good = {"type": "alerting", "name": "A", "duration": 0, "labels": {}}
