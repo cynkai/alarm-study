@@ -316,6 +316,72 @@ class ScopedResultTests(unittest.TestCase):
         self.assertIn("for가 0분 0초", text)
         self.assertIn("동일한 룰을 찾을 수 없", text)
 
+    def test_timing_change_then_restore_preserves_controls_and_reports_first_reload(self):
+        edited = {**checkout_rule("edited"), "keep_firing_for": 0, "interval": 1}
+        control = {**edited, "file": "other.yml", "group": "inputs",
+                   "labels": {"source": "control"}, "evaluation_groups": [OTHER]}
+        original = [edited, control]
+        samples = [alert_samples("CheckoutFailure", "firing", [1005, 1010, 1040], **r["labels"]) for r in original]
+        baseline = json.loads(self.result(original, {}, samples)[1])
+        for field, value, message in (("keep_firing_for", 30, "keep_firing_for"), ("interval", 2.5, "평가 간격")):
+            with self.subTest(field=field):
+                changed = [control, {**edited, field: value}]
+                history = {"reloads": (1010, 1020, 1030),
+                           "journal": [(1010, original), (1020, changed), (1030, original)]}
+                code, output, errors = self.result(original, {}, samples, **history)
+                self.assertEqual((code, errors), (1, ""))
+                rows = {row["labels"]["source"]: row for row in json.loads(output)["alerts"]}
+                self.assertEqual(rows["control"], next(r for r in baseline["alerts"] if r["labels"] == control["labels"]))
+                self.assertEqual(rows["control"]["new_firing_count"], 2)
+                row = rows["edited"]
+                self.assertEqual(row["evaluation_status"], "withheld")
+                self.assertEqual((row["configured_keep_firing_for_seconds"], row["configured_interval_seconds"]), (0, 1))
+                self.assertFalse({"new_pending_count", "new_firing_count", "firing_seconds"} & row.keys())
+                gap, = row["evaluation_gaps"]
+                self.assertEqual((gap["reason"], gap["timestamp"], gap[f"observed_{field}_seconds"]),
+                                 (f"alert_{field}_changed", 1020, value))
+                text = self.result(original, {}, samples, as_json=False, **history)[1]
+                self.assertIn(message, text)
+                self.assertIn(f"{value}초", text)
+                self.assertEqual(self.result(original, {}, samples, now=1020, **history)[0], 0)
+
+    def test_disabling_keep_firing_for_reports_zero_and_ignores_later_changes(self):
+        edited = {**checkout_rule("edited"), "keep_firing_for": 20}
+        control = {**checkout_rule("control"), "keep_firing_for": 0}
+        original = [edited, control]
+        history = {"reloads": (1020, 1060), "journal": [
+            (1020, [{**edited, "keep_firing_for": 0}, control]),
+            (1060, [edited, {**control, "keep_firing_for": 30}]),
+        ]}
+        code, output, errors = self.result(original, {}, [], **history)
+        self.assertEqual((code, errors), (1, ""))
+        rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+        self.assertEqual(rows["control"]["configured_keep_firing_for_seconds"], 0)
+        self.assertEqual(rows["control"]["new_firing_count"], 0)
+        self.assertEqual(rows["edited"]["configured_keep_firing_for_seconds"], 20)
+        gap, = rows["edited"]["evaluation_gaps"]
+        self.assertEqual((gap["reason"], gap["observed_keep_firing_for_seconds"]), ("alert_keep_firing_for_changed", 0))
+
+    def test_optional_timing_settings_distinguish_missing_values_from_zero(self):
+        legacy = checkout_rule("quiet")
+        for field, value in (("keep_firing_for", 0), ("interval", 1)):
+            known = {**legacy, field: value}
+            for before, after in ((known, legacy), (legacy, known)):
+                with self.subTest(field=field, before=before):
+                    control = checkout_rule("control")
+                    code, output, _ = self.result([before, control], {}, [], reloads=(1015,),
+                                                  journal=[(1015, [after, control])])
+                    self.assertEqual(code, 1)
+                    rows = {r["labels"]["source"]: r for r in json.loads(output)["alerts"]}
+                    gap, = rows["quiet"]["evaluation_gaps"]
+                    self.assertEqual(gap["reason"], f"alert_{field}_unknown")
+                    self.assertEqual(gap.get(f"observed_{field}_seconds"), after.get(field))
+                    self.assertEqual(rows["quiet"].get(f"configured_{field}_seconds"), before.get(field))
+                    self.assertEqual(rows["control"]["new_firing_count"], 0)
+            code, output, errors = self.result([known], {}, reloads=(1015,), journal=[(1015, [{**known, field: 10}])])
+            self.assertEqual((code, output), (1, ""))
+            self.assertIn("10초", errors)
+
     def test_query_change_then_restore_keeps_same_name_control_and_first_reload(self):
         edited = {**checkout_rule("edited"), "query_sha256": "a" * 64}
         control = {**checkout_rule("control"), "query_sha256": edited["query_sha256"]}

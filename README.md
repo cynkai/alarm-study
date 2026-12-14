@@ -150,11 +150,21 @@ docker compose run --rm -T check result --run RUN_ID --json
 
 관측 라벨이 활성화 당시의 동명 룰 중 어느 것과도 일치하지 않으면 그 이름의 룰을 모두 보류합니다(`alert_unmatched`). 다른 이름의 룰은 별도로 판정합니다. 부분 결과의 `evaluation_gaps`에는 각 사유가 처음 관측된 시각(`timestamp`)과 당시 라벨(`observed_labels`)을 남깁니다.
 
-`payments`는 장애가 처음 활성화될 때 Prometheus에 로드된 룰의 이름·파일·그룹·라벨·`for`를 실행 ID와 함께 기록합니다. JSON의 `rule_snapshot_status`가 `captured`이면 `configured_for_seconds`는 그때의 `for`입니다. 실험 종료 후 룰을 리로드하고 처음으로 `check result --run RUN_ID`를 실행해도 당시 설정으로 조회됩니다. Pending과 울림은 Prometheus가 해당 기간의 시계열을 보존하는 동안 다시 집계할 수 있습니다.
+`payments`는 장애가 처음 활성화될 때 Prometheus에 로드된 룰의 이름·파일·그룹·라벨과 시간 설정을 실행 ID와 함께 기록합니다. JSON의 `rule_snapshot_status`가 `captured`이면 아래 설정은 활성화 당시의 값입니다. 실험 종료 후 룰을 리로드하고 처음으로 `check result --run RUN_ID`를 실행해도 당시 설정으로 조회됩니다. Pending과 울림은 Prometheus가 해당 기간의 시계열을 보존하는 동안 다시 집계할 수 있습니다.
 
 실험 중 리로드한 설정이 기록되면 `check result`는 활성화 당시의 파일·그룹·이름·라벨로 각 룰을 다시 찾습니다. 일치하는 룰이 사라지거나(`alert_missing`) 여러 개가 되면(`alert_duplicate`) 해당 룰의 판정을 보류합니다. 삭제된 룰에 Pending이나 울림 기록이 전혀 없어도 0회로 집계하지 않습니다.
 
-`for`가 바뀐 룰도 보류합니다(`alert_for_changed`). 예를 들어 180초를 5초로 줄였다가 실험 중에 원복하면 부분 결과의 `configured_for_seconds`는 180이고, `evaluation_gaps`에 처음 변경된 시각(`timestamp`)과 변경값(`observed_for_seconds` = 5)이 남습니다.
+시간 설정이 바뀌면 실험 도중 원복해도 해당 알람의 판정을 보류합니다. 부분 결과의 `evaluation_gaps`에 처음 변경한 리로드 시각(`timestamp`)과 변경값이 남습니다. 시간 설정의 단위는 초입니다.
+
+| 시간 설정 | 활성화 당시 값 | 리로드 후 값 | 보류 사유 |
+| --- | --- | --- | --- |
+| 조건을 유지해야 하는 시간(`for`) | `configured_for_seconds` | `observed_for_seconds` | `alert_for_changed` |
+| 조건이 사라진 뒤 울림을 유지하는 시간(`keep_firing_for`) | `configured_keep_firing_for_seconds` | `observed_keep_firing_for_seconds` | `alert_keep_firing_for_changed` |
+| 룰 그룹의 실제 평가 간격(`interval`) | `configured_interval_seconds` | `observed_interval_seconds` | `alert_interval_changed` |
+
+예를 들어 동명 알람 중 하나의 `keep_firing_for`만 0초에서 30초로 늘리면 조건이 잠시 끊겨도 해당 알람은 계속 울릴 수 있습니다. 그 알람과 해당 상태를 읽는 알람은 보류하고 독립적인 동명 알람은 계속 집계합니다. 평가 간격 변경은 그 그룹의 모든 알람과 해당 그룹의 기록 룰이나 알람을 참조하는 알람에 영향을 줍니다. 참조를 통한 변경의 보류 사유는 `alert_inputs_changed`입니다.
+
+이전 기록에 `keep_firing_for`나 평가 간격이 없으면 해당 필드를 생략합니다. 리로드 전후 중 한쪽에만 값이 있으면 `alert_keep_firing_for_unknown` 또는 `alert_interval_unknown`으로 보류합니다. 양쪽 모두 값이 없으면 해당 설정은 비교하지 않습니다.
 
 **알람 룰의 쿼리 식만 바꿨다가 원복해도** 해당 룰의 Pending과 울림 집계를 보류합니다(`alert_query_changed`). 예를 들어 라벨과 `for`를 유지한 채 임계값만 바꾸면 `evaluation_gaps`에 처음 변경된 리로드 시각이 남습니다. 같은 이름이라도 라벨로 구별되는 다른 룰은 계속 집계합니다. 집계 종료 이후의 리로드는 이전 실행에 영향을 주지 않습니다.
 
