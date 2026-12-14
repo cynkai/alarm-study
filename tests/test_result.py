@@ -501,6 +501,71 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(tuple(alerts["fast"][key] for key in fields), (1, 990, 2, 5, 2, 10))
         self.assertEqual(tuple(alerts["slow"][key] for key in fields), (0, None, 1, 30, 0, 0))
 
+    def test_ambiguous_series_only_withholds_matching_candidates(self):
+        observed = {"team": "pay", "tier": "api"}
+        rules = [
+            recorded_rule("Shared", 10, team="pay"),
+            recorded_rule("Shared", 30, **observed),
+            recorded_rule("Shared", 5, team="stock"),
+            recorded_rule("Direct", 10),
+        ]
+        history = [
+            series("Shared", "pending", [1000, 1005], **observed),
+            series("Shared", "pending", [1000], **observed, zone="west"),
+            series("Shared", "firing", [1015, 1020], **observed),
+            series("Shared", "firing", [1010], team="pay"),
+            series("Shared", "pending", [1005], team="stock"),
+            series("Shared", "firing", [1010, 1015], team="stock"),
+            series("Direct", "pending", [1010, 1015]),
+            series("Direct", "firing", [1020, 1025, 1030]),
+        ]
+        for samples in (history, history[::-1]):
+            with redirect_stderr(io.StringIO()) as errors:
+                code, output, _ = self.run_rule_report(rules, samples)
+            self.assertEqual(code, 1)
+            self.assertTrue(output, errors.getvalue())
+            report = json.loads(output)
+            self.assertEqual((report["schema_version"], report["evaluation_status"]), (2, "partial"))
+            rows = report["alerts"]
+            self.assertEqual(len(rows), 4)
+            fields = ("new_pending_count", "longest_new_pending_seconds", "new_firing_count", "firing_seconds")
+            direct, = [r for r in rows if r["name"] == "Direct"]
+            stock, = [r for r in rows if r.get("labels") == {"team": "stock"}]
+            self.assertEqual(tuple(direct[k] for k in fields), (1, 10, 1, 15))
+            self.assertEqual(tuple(stock[k] for k in fields), (1, 5, 1, 10))
+            withheld = [r for r in rows if r.get("evaluation_status") == "withheld"]
+            self.assertCountEqual([r["configured_for_seconds"] for r in withheld], [10, 30])
+            for row in withheld:
+                self.assertTrue(row.keys().isdisjoint(fields))
+                gap, = row["evaluation_gaps"]
+                self.assertEqual((gap["reason"], gap["observed_labels"], gap["timestamp"]),
+                                 ("alert_ambiguous", observed, 1000))
+
+        code, output, _ = self.run_rule_report(rules, history, as_json=False)
+        self.assertEqual(code, 1)
+        self.assertIn("관측 라벨", output)
+        self.assertIn("판정 보류", output)
+        self.assertIn("새 울림 1회 · 장애 중 울린 시간 0분 15초", output)
+
+    def test_unmatched_baseline_series_withholds_only_its_own_name(self):
+        rules = [recorded_rule("Shared", 5, variant="fast"), recorded_rule("Shared", 60, variant="slow"),
+                 recorded_rule("Direct", 0)]
+        history = [series("Shared", "pending", [995], variant="old"),
+                   series("Shared", "firing", [1010], variant="fast"),
+                   series("Direct", "firing", [1015, 1020])]
+        with redirect_stderr(io.StringIO()) as errors:
+            code, output, _ = self.run_rule_report(rules, history)
+        self.assertEqual(code, 1)
+        self.assertTrue(output, errors.getvalue())
+        direct, fast, slow = json.loads(output)["alerts"]
+        self.assertEqual((direct["name"], direct["firing_seconds"]), ("Direct", 10))
+        for row in (fast, slow):
+            self.assertEqual(row["evaluation_status"], "withheld")
+            self.assertNotIn("new_firing_count", row)
+            gap, = row["evaluation_gaps"]
+            self.assertEqual((gap["reason"], gap["observed_labels"], gap["timestamp"]),
+                             ("alert_unmatched", {"variant": "old"}, 995))
+
     def test_uncertain_rule_identity_withholds_results(self):
         cases = [
             ([{"team": "pay"}, {"team": "pay", "tier": "api"}], {"team": "pay", "tier": "api"}),

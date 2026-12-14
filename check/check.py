@@ -260,6 +260,7 @@ class ObservationGap:
     reason: Literal[
         "coverage", "restart", "unknown", "app_coverage", "app_restart",
         "traffic_silent", "traffic_unknown", "app_boundary", "rule_failure", "rule_coverage", "rule_boundary",
+        "alert_ambiguous", "alert_unmatched",
     ] = "coverage"
     group: str | None = None
     until: float | None = None
@@ -267,6 +268,15 @@ class ObservationGap:
     reload_epochs: frozenset[float | None] = field(default=frozenset(), compare=False)
     reload_window: tuple[float, float] | None = field(default=None, compare=False)
     rule: str | None = None
+    observed_labels: dict[str, str] | None = field(default=None, hash=False)
+
+    def report(self):
+        data = {"reason": self.reason, "group": self.group, "timestamp": self.timestamp, "until": self.until}
+        if self.rule:
+            data["rule"] = self.rule
+        if self.observed_labels is not None:
+            data["observed_labels"] = self.observed_labels
+        return data
 
 
 def raw_observations(job: str, metrics: str, start: float, query_end: float):
@@ -798,6 +808,7 @@ class RuleObservations:
     gaps: tuple[ObservationGap, ...] = ()
     firing_times: set[float] = field(default_factory=set)
     pending_by_labels: dict[frozenset[tuple[str, str]], set[float]] = field(default_factory=dict)
+    attribution_gaps: dict[str, ObservationGap] = field(default_factory=dict)
 
     def matches(self, observed: dict[str, str]) -> bool:
         # Templates are expanded by Prometheus. Only literal output labels can rule out a match.
@@ -806,9 +817,13 @@ class RuleObservations:
             for key, value in self.labels.items() if key not in ALERT_SERIES_LABELS
         )
 
-
-class RuleAttributionError(ValueError):
-    pass
+    def record_attribution_gap(self, reason, timestamp, labels):
+        # Keep one reproducible example per reason across instances and query pages.
+        previous = self.attribution_gaps.get(reason)
+        if previous is None or timestamp < previous.timestamp or (
+            timestamp == previous.timestamp and sorted(labels.items()) < sorted(previous.observed_labels.items())
+        ):
+            self.attribution_gaps[reason] = ObservationGap(timestamp, reason, self.group, observed_labels=labels)
 
 
 def alert_identity(rule):
@@ -841,6 +856,10 @@ def alert_evaluation_gaps(snapshot, epochs, gaps):
 
 
 def gap_message(gap):
+    if gap.reason in {"alert_ambiguous", "alert_unmatched"}:
+        labels = json.dumps(gap.observed_labels, ensure_ascii=False, sort_keys=True)
+        detail = "여러 룰과 일치함" if gap.reason == "alert_ambiguous" else "어느 룰과도 일치하지 않음"
+        return f"{kst(gap.timestamp)} 관측 라벨 {labels} · 활성화 시점의 {detail}."
     group = f" ({gap.group})" if gap.group else ""
     if gap.reason == "rule_failure":
         if gap.rule:
@@ -871,13 +890,12 @@ def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gap
         if name in by_name:
             candidates = [rule for rule in by_name[name] if rule.matches(labels)]
             if len(candidates) != 1:
-                if all(rule.gaps for rule in candidates or by_name[name]):
-                    continue
-                detail = "활성화 시점의 룰과 일치하지 않음" if not candidates else "활성화 시점의 여러 룰과 일치함"
-                raise RuleAttributionError(
-                    f"{name}: {detail}. 관측 라벨 {json.dumps(labels, ensure_ascii=False, sort_keys=True)}. "
-                    "룰별 결과를 판정할 수 없음."
-                )
+                # An unmatched series can reflect a label change on any rule of this name.
+                reason = "alert_ambiguous" if candidates else "alert_unmatched"
+                observed_at = min(ticks)
+                for rule in candidates or by_name[name]:
+                    rule.record_attribution_gap(reason, observed_at, labels)
+                continue
             owner = candidates[0]
         else:
             # Without a recorded definition, expression labels cannot be distinguished from rule labels.
@@ -897,19 +915,18 @@ def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gap
         r.name, r.file or "", r.group or "", sorted(r.labels.items()), r.duration or 0
     ))
     for rule in rows:
-        issues = rule.gaps
+        issues = [*rule.gaps, *sorted(rule.attribution_gaps.values(), key=lambda g: (g.timestamp, g.reason))]
         if issues:
             report = {
                 "name": rule.name, "configured_for_seconds": rule.duration, "evaluation_status": "withheld",
-                "evaluation_gaps": [{"reason": g.reason, "group": g.group, "timestamp": g.timestamp,
-                                     "until": g.until, **({"rule": g.rule} if g.rule else {})} for g in issues],
+                "evaluation_gaps": [gap.report() for gap in issues],
             }
         else:
             report = alert_summary(rule, fault_on, observed_end)
         if rule.file is None:
             if rule.labels:
                 report["observed_labels"] = rule.labels
-        elif len(by_name[rule.name]) > 1:
+        elif len(by_name[rule.name]) > 1 or rule.attribution_gaps:
             report.update(labels=rule.labels, rule_file=rule.file, rule_group=rule.group)
         reports.append(report)
     return reports
@@ -1119,12 +1136,18 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         return 1
 
     series = alert_history(baseline_start, observed_end)
-    try:
-        alerts = summarize_rules(snapshot or [], series, fault_on, observed_end, affected, tuple(first_gaps))
-    except RuleAttributionError as error:
-        print(f"경고: {error}", file=error_output)
+    alerts = summarize_rules(snapshot or [], series, fault_on, observed_end, affected, tuple(first_gaps))
+    withheld = [alert for alert in alerts if alert.get("evaluation_status") == "withheld"]
+    if withheld and len(withheld) == len(alerts):
+        warnings = dict.fromkeys(
+            f"{alert['name']}: {gap_message(ObservationGap(**gap))}"
+            for alert in withheld for gap in alert["evaluation_gaps"]
+        )
+        for warning in warnings:
+            print(f"경고: {warning}", file=error_output)
+        print("      룰별 결과를 판정할 수 없음.", file=error_output)
         return 1
-    partial = any(alert.get("evaluation_status") == "withheld" for alert in alerts)
+    partial = bool(withheld)
     if as_json:
         print(json.dumps({
             "schema_version": 2 if partial else 1,

@@ -574,6 +574,28 @@ class ScopedResultTests(unittest.TestCase):
                                       receipts=[bridge, receipt, next_bridge])
         self.assertEqual((code, output), (1, ""))
 
+    def test_failed_rule_stays_a_candidate_and_keeps_both_reasons(self):
+        failed = checkout_rule("derived", RECORD)
+        other = {**checkout_rule("raw"), "labels": {"service": "checkout"}}
+        control = {**checkout_rule("control"), "name": "Direct"}
+        shared = alert_samples("CheckoutFailure", "firing", [1010, 1015], **failed["labels"])
+        direct = alert_samples("Direct", "firing", [1010, 1015], **control["labels"])
+
+        code, output, _ = self.result([failed, other, control], {RECORD: 1015}, [shared, direct])
+        self.assertEqual(code, 1)
+        reports = json.loads(output)["alerts"]
+        self.assertEqual(next(row for row in reports if row["name"] == "Direct")["firing_seconds"], 10)
+        for rule in (failed, other):
+            row = next(r for r in reports if r.get("labels") == rule["labels"])
+            self.assertNotIn("new_firing_count", row)
+            reasons = {g["reason"] for g in row["evaluation_gaps"]}
+            self.assertEqual(reasons, {"rule_failure", "alert_ambiguous"} if rule == failed else {"alert_ambiguous"})
+
+        code, output, errors = self.result([failed, other], {RECORD: 1015}, [shared])
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn(RECORD, errors)
+        self.assertEqual(errors.count("관측 라벨"), 1)
+
     def test_ambiguity_between_withheld_rules_does_not_hide_unrelated_firing(self):
         first = checkout_rule("record", RECORD)
         second = {**first, "labels": {"team": "payments"}}
