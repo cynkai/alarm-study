@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 import tempfile
@@ -228,11 +229,24 @@ class PaymentsLifecycleTests(LifecycleFixture):
                      if record["event"] == "rule_snapshot"}
         self.assertEqual(snapshots[run], [
             {"file": "shop.yml", "group": "shop", "name": "Checkout", "duration": hold, "labels": {"variant": label},
+             "query_sha256": hashlib.sha256(b"up").hexdigest(),
              "evaluation_groups": ["/etc/prometheus/rules/shop.yml;shop"],
              "evaluation_rules": {"/etc/prometheus/rules/shop.yml;shop": ["Checkout"]}}
             for label, hold in (("fast", 20), ("slow", 180))
         ])
         self.assertEqual([r["duration"] for r in snapshots[later]], [60, 180])
+
+    def test_snapshot_hashes_only_available_queries_even_when_parsing_fails(self):
+        query = 'up{service="결제"}'
+        self.parsed[query] = {"type": "unknownNode"}
+        self.rules["data"]["groups"] = [{"file": "shop.yml", "name": "shop", "rules": [
+            {"type": "alerting", "name": name, "duration": 0, **fields}
+            for name, fields in (("Missing", {}), ("Invalid", {"query": 42}), ("Blank", {"query": "  "}),
+                                 ("Unparsed", {"query": query}))
+        ]}]
+        _, rules = payments.rule_snapshot(1000)
+        self.assertEqual({r["name"]: r["query_sha256"] for r in rules if "query_sha256" in r},
+                         {"Unparsed": hashlib.sha256(query.encode()).hexdigest()})
 
     def test_snapshot_tracks_transitive_producers_and_only_marks_unproven_alerts_unknown(self) -> None:
         def selector(name, op="="):
@@ -383,6 +397,10 @@ class PaymentsLifecycleTests(LifecycleFixture):
                          [("rule_snapshot", 900), ("rule_dependencies", 1007), ("rule_dependencies", 1016)])
         self.assertEqual([r["rules"][0]["evaluation_groups"] for r in captures],
                          [["/a;alerts"], ["/a;alerts", "/r;record"], ["/a;alerts"]])
+        self.assertEqual([r["rules"][0]["query_sha256"] for r in captures],
+                         [hashlib.sha256(q).hexdigest() for q in (b"requests", b"rec", b"requests")])
+        for capture in captures:
+            self.assertNotIn("query", capture["rules"][0])
 
     def test_restart_resumes_the_latest_epoch_once_and_late_workers_cannot_append(self):
         run = self.start()
