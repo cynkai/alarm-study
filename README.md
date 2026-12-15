@@ -146,9 +146,11 @@ docker compose run --rm -T check result --run RUN_ID --json
 
 같은 이름의 룰을 비교할 때는 각 룰에 `variant: fast`, `variant: slow`처럼 값이 다른 고정 라벨을 지정하세요. 텍스트와 JSON 모두 룰마다 한 행을 표시하며, JSON에서는 `labels`, `rule_file`, `rule_group`으로 구분합니다.
 
-관측 라벨이 활성화 당시 여러 룰과 일치하면 해당 후보만 보류합니다(`alert_ambiguous`). 예를 들어 `team: pay`인 룰과 여기에 `tier: api`까지 지정한 룰이 있으면 두 라벨이 함께 관측된 기록은 어느 쪽에서 나왔는지 확정할 수 없습니다. 같은 이름이라도 `team: orders`인 룰은 계속 집계합니다.
+실험 중 동명 룰을 추가하거나 기존 룰의 라벨을 바꿨다면 `check result`는 기록된 리로드 시각과 `timestamp(ALERTS)`의 원본 표본 시각을 대조합니다. 원복 직후 조회된 표본도 생성 당시의 룰과 비교합니다. 횟수와 시간은 계속 5초 간격으로 집계합니다.
 
-관측 라벨이 활성화 당시의 동명 룰 중 어느 것과도 일치하지 않으면 그 이름의 룰을 모두 보류합니다(`alert_unmatched`). 다른 이름의 룰은 별도로 판정합니다. 부분 결과의 `evaluation_gaps`에는 각 사유가 처음 관측된 시각(`timestamp`)과 당시 라벨(`observed_labels`)을 남깁니다.
+예를 들어 `team: pay`인 룰이 있을 때 `team: pay, tier: api`인 동명 룰을 추가하면 두 라벨이 함께 관측된 표본은 어느 쪽에서 나왔는지 확정할 수 없습니다. 해당 후보만 보류하고(`alert_ambiguous`) 같은 이름의 `team: orders` 룰은 계속 집계합니다. 당시 어떤 룰과도 맞지 않는 표본은 그 이름의 룰을 모두 보류합니다(`alert_unmatched`). 두 경우 모두 부분 결과의 `evaluation_gaps`에 처음 관측된 시각(`timestamp`)과 라벨(`observed_labels`)을 남깁니다.
+
+실험 도중 추가된 동명 룰이 표본의 출처가 될 수 있으면 별도 행으로 표시합니다. 활성화 당시에는 없던 룰이므로 `configured_for_seconds`는 `null`이고 `alert_added`와 추가 시각을 남겨 판정을 보류합니다. 라벨을 바꾼 경우 이전 라벨의 룰은 `alert_missing`으로 표시됩니다. 새 룰에 맞는 표본이 없으면 추가 행이 생기지 않습니다.
 
 `payments`는 장애가 처음 활성화될 때 Prometheus에 로드된 룰의 이름·파일·그룹·라벨과 시간 설정을 실행 ID와 함께 기록합니다. JSON의 `rule_snapshot_status`가 `captured`이면 아래 설정은 활성화 당시의 값입니다. 실험 종료 후 룰을 리로드하고 처음으로 `check result --run RUN_ID`를 실행해도 당시 설정으로 조회됩니다. Pending과 울림은 Prometheus가 해당 기간의 시계열을 보존하는 동안 다시 집계할 수 있습니다.
 
