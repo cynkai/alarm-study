@@ -228,7 +228,7 @@ def record_consumer(source):
 
 class ScopedResultTests(unittest.TestCase):
     def result(self, rules, failures, series=None, *, now=1200, as_json=True, reloads=(), journal=(), receipts=(),
-               during_wait=(), run_id="chosen"):
+               during_wait=(), run_id="chosen", expected_query="ALERTS"):
         events = [
             {"event": "armed", "run_id": "chosen", "start": 1000, "end": 1060},
             {"event": "on", "run_id": "chosen", "ts": 1000},
@@ -243,7 +243,7 @@ class ScopedResultTests(unittest.TestCase):
         def api(path, params):
             if path == "/api/v1/query_range":
                 self.assertIsNotNone(series, "A fully withheld run must stop before querying ALERTS")
-                self.assertEqual(params, {"query": "ALERTS", "start": 400, "end": min(now, 1060), "step": 5})
+                self.assertEqual(params, {"query": expected_query, "start": 400, "end": min(now, 1060), "step": 5})
                 return {"result": series}
             self.assertEqual(path, "/api/v1/query")
             self.assertIn(FAILURES, params["query"])
@@ -286,6 +286,93 @@ class ScopedResultTests(unittest.TestCase):
             ):
                 code = check.result(run_id=run_id, as_json=as_json)
         return code, output.getvalue(), errors.getvalue()
+
+    @staticmethod
+    def timestamped_alert(state, labels, *samples):
+        row = alert_samples("CheckoutFailure", state, [], **labels)
+        row["values"] = [[tick, str(source)] for tick, source in samples]
+        return row
+
+    def test_added_variant_only_withholds_matching_original_at_first_overlapping_sample(self):
+        pay = {**checkout_rule("pay"), "labels": {"team": "pay"}}
+        orders = {**pay, "labels": {"team": "orders"}}
+        observed = {"team": "pay", "tier": "api"}
+        original = [pay, orders]
+        samples = [
+            self.timestamped_alert("firing", observed, (1025, 1024.5)),
+            self.timestamped_alert("pending", observed, (1015, 1011.9), (1020, 1019.5)),
+            self.timestamped_alert("firing", orders["labels"], (1010, 1009.5), (1015, 1014.5), (1020, 1019.5)),
+        ]
+        for tier in ("api", "{{ $labels.tier }}"):
+            with self.subTest(tier=tier):
+                added = {**pay, "group": "extra", "labels": {"team": "pay", "tier": tier}}
+                code, output, errors = self.result(
+                    original, {}, samples, reloads=(1012, 1032), expected_query="timestamp(ALERTS)",
+                    journal=[(1012, [added, *original]), (1032, original)])
+                self.assertEqual((code, errors), (1, ""))
+                rows = json.loads(output)["alerts"]
+                control, = [r for r in rows if r.get("labels") == orders["labels"]]
+                self.assertEqual((control["new_firing_count"], control["firing_seconds"]), (1, 15))
+                withheld, = [r for r in rows if r.get("labels") == pay["labels"]]
+                self.assertFalse({"new_pending_count", "new_firing_count", "firing_seconds"} & withheld.keys())
+                gap, = withheld["evaluation_gaps"]
+                self.assertEqual((gap["reason"], gap["timestamp"], gap["observed_labels"]),
+                                 ("alert_ambiguous", 1020, observed))
+                extra, = [r for r in rows if r.get("rule_group") == "extra"]
+                self.assertEqual([g["reason"] for g in extra["evaluation_gaps"]], ["alert_added", "alert_ambiguous"])
+                self.assertNotIn("firing_seconds", extra)
+
+    def test_renamed_variant_last_sample_after_restore_does_not_withhold_control(self):
+        old, new, control = map(checkout_rule, ("old", "new", "control"))
+        original = [old, control]
+        samples = [
+            self.timestamped_alert("firing", new["labels"], (1035, 1031.9)),
+            self.timestamped_alert("firing", control["labels"], (1025, 1024.5), (1030, 1029.5), (1035, 1034.5)),
+        ]
+        code, output, errors = self.result(
+            original, {}, samples, reloads=(1012, 1032), expected_query="timestamp(ALERTS)",
+            journal=[(1012, [new, control]), (1032, original)])
+        self.assertEqual((code, errors), (1, ""))
+        rows = json.loads(output)["alerts"]
+        stable, = [r for r in rows if r.get("labels") == control["labels"]]
+        self.assertEqual((stable["new_firing_count"], stable["firing_seconds"]), (1, 15))
+        held = {r["evaluation_gaps"][0]["reason"]: r for r in rows if r.get("evaluation_status") == "withheld"}
+        self.assertEqual(set(held), {"alert_missing", "alert_added"})
+        self.assertEqual(held["alert_missing"]["labels"], old["labels"])
+        self.assertEqual(held["alert_added"]["labels"], new["labels"])
+        self.assertEqual(held["alert_added"]["evaluation_gaps"][0]["timestamp"], 1012)
+        self.assertIsNone(held["alert_added"]["configured_for_seconds"])
+        self.assertNotIn("new_firing_count", held["alert_added"])
+
+    def test_added_variant_without_matching_source_samples_preserves_original_counts(self):
+        original = checkout_rule("pay")
+        added = {**original, "labels": {**original["labels"], "tier": "api"}}
+        history = {"reloads": (1012, 1032), "journal": [(1012, [original, added]), (1032, [original])]}
+        # The first grid tick follows the addition, but its source predates the reload.
+        samples = [self.timestamped_alert("firing", added["labels"], (1015, 1011.9), (1035, 1032))]
+        code, output, errors = self.result([original], {}, samples, expected_query="timestamp(ALERTS)", **history)
+        self.assertEqual((code, errors), (0, ""))
+        row, = json.loads(output)["alerts"]
+        self.assertEqual((row["new_firing_count"], row["firing_seconds"]), (2, 10))
+        self.assertEqual(self.result([original], {}, [], now=1012, **history)[0], 0)
+
+    def test_pending_stays_continuous_across_pages_and_added_variant_epochs(self):
+        stable, added = checkout_rule("stable"), checkout_rule("added")
+        base = {check.alert_identity(stable): stable}
+        changed = {**base, check.alert_identity(added): added}
+        variants = check.reloaded_variants([stable], {1013: base, 1005: changed}, 1000, 1017.5)
+        first = self.timestamped_alert("pending", stable["labels"], (1000, 999), (1005, 1005))
+        last = self.timestamped_alert("pending", stable["labels"], (1010, 1009), (1015, 1014))
+        extra = self.timestamped_alert("firing", added["labels"], (1010, 1009))
+        with (
+            patch.object(check, "MAX_POINTS_PER_QUERY", 2),
+            patch.object(check, "api", side_effect=[{"result": [first]}, {"result": [last, extra]}]) as api,
+        ):
+            series = check.alert_history(1000, 1017.5, source_times=True)
+            rows = check.summarize_rules([stable], series, 1000, 1017.5, variants=variants)
+        self.assertEqual([c.args[1]["query"] for c in api.call_args_list], ["timestamp(ALERTS)"] * 2)
+        control, = [row for row in rows if row["labels"] == stable["labels"]]
+        self.assertEqual((control["new_pending_count"], control["longest_new_pending_seconds"]), (1, 17.5))
 
     def test_reload_then_restore_withholds_only_changed_or_missing_alerts(self):
         changed, quiet, control = map(checkout_rule, ("changed", "quiet", "control"))
