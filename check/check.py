@@ -244,12 +244,13 @@ def episodes(times):
     return [(a, b + STEP) for a, b in out]
 
 
-def alert_history(start: float, end: float):
+def alert_history(start: float, end: float, *, source_times=False):
     """Page the inclusive Prometheus range on one continuous evaluation grid."""
+    query = "timestamp(ALERTS)" if source_times else "ALERTS"
     while start <= end:
         page_end = min(end, start + (MAX_POINTS_PER_QUERY - 1) * STEP)
         yield from api("/api/v1/query_range", {
-            "query": "ALERTS", "start": start, "end": page_end, "step": STEP,
+            "query": query, "start": start, "end": page_end, "step": STEP,
         })["result"]
         start += MAX_POINTS_PER_QUERY * STEP
 
@@ -260,7 +261,7 @@ class ObservationGap:
     reason: Literal[
         "coverage", "restart", "unknown", "app_coverage", "app_restart",
         "traffic_silent", "traffic_unknown", "app_boundary", "rule_failure", "rule_coverage", "rule_boundary",
-        "alert_ambiguous", "alert_unmatched", "alert_missing", "alert_duplicate", "alert_for_changed",
+        "alert_ambiguous", "alert_unmatched", "alert_missing", "alert_added", "alert_duplicate", "alert_for_changed",
         "alert_keep_firing_for_changed", "alert_keep_firing_for_unknown",
         "alert_interval_changed", "alert_interval_unknown",
         "alert_query_changed", "alert_query_unknown", "alert_inputs_changed", "alert_inputs_unknown",
@@ -917,6 +918,8 @@ def alert_evaluation_gaps(snapshot, epochs, gaps):
 def gap_message(gap):
     if gap.reason == "alert_missing":
         return f"{kst(gap.timestamp)} 리로드 후 활성화 당시와 동일한 룰을 찾을 수 없습니다."
+    if gap.reason == "alert_added":
+        return f"{kst(gap.timestamp)} 리로드로 동명 룰이 추가되어 활성화 시점부터의 결과를 집계할 수 없습니다."
     if gap.reason == "alert_duplicate":
         return f"{kst(gap.timestamp)} 리로드 후 파일·그룹·이름·라벨이 같은 룰이 여러 개입니다."
     if gap.reason == "alert_for_changed":
@@ -941,7 +944,7 @@ def gap_message(gap):
     if gap.reason in {"alert_ambiguous", "alert_unmatched"}:
         labels = json.dumps(gap.observed_labels, ensure_ascii=False, sort_keys=True)
         detail = "여러 룰과 일치함" if gap.reason == "alert_ambiguous" else "어느 룰과도 일치하지 않음"
-        return f"{kst(gap.timestamp)} 관측 라벨 {labels} · 활성화 시점의 {detail}."
+        return f"{kst(gap.timestamp)} 관측 라벨 {labels} · {detail}."
     group = f" ({gap.group})" if gap.group else ""
     if gap.reason == "rule_failure":
         if gap.rule:
@@ -952,26 +955,75 @@ def gap_message(gap):
     return f"{kst(gap.timestamp)}에 룰 그룹{group}의 평가 실패 카운터가 연속해서 수집됐는지 확인할 수 없습니다."
 
 
-def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gaps=()):
+def reloaded_variants(snapshot, epochs, fault_on, observed_end):
+    """Keep the rules active at each reload for names that gained a new identity."""
+    original = {alert_identity(rule) for rule in snapshot}
+    names = {rule["name"] for rule in snapshot}
+    reloads = sorted(ts for ts in epochs if fault_on <= ts < observed_end)
+    changed = names.intersection(key[2] for ts in reloads for key in epochs[ts] if key not in original)
+    if not changed:
+        return {}
+    # An empty list matters when every variant of a name was removed.
+    variants = {name: {ts: [] for ts in reloads} for name in changed}
+    for ts in reloads:
+        for key in epochs[ts]:
+            name = key[2]
+            if name in variants:
+                variants[name][ts].append(key)
+    return variants
+
+
+def alert_sample_groups(series, variants, observed_end):
+    """Group ticks on a query page by the configuration that produced each sample."""
+    for row in series:
+        metric = row["metric"]
+        epochs = variants.get(metric["alertname"], {})
+        times = list(epochs)
+        groups = defaultdict(set)
+        for tick, value in row["values"]:
+            tick = float(tick)
+            if tick >= observed_end:
+                continue
+            # A range query may still return the previous rule's last sample after a reload.
+            # Choose the owner by source time, but keep the grid tick for episode lengths.
+            index = bisect_right(times, float(value)) if times else 0
+            groups[index].add(tick)
+        for index, ticks in groups.items():
+            yield metric, ticks, epochs[times[index - 1]] if index else None
+
+
+def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gaps=(), *, variants=None):
     affected = affected or {}
+    variants = variants or {}
     by_name = {}
+    by_key = defaultdict(list)
     for definition in snapshot:
+        key = alert_identity(definition)
         rule = RuleObservations(definition["name"], definition["labels"], definition["duration"],
-                                definition["file"], definition["group"], affected.get(alert_identity(definition), ()),
+                                definition["file"], definition["group"], affected.get(key, ()),
                                 keep_firing_for=definition.get("keep_firing_for"), interval=definition.get("interval"))
         by_name.setdefault(rule.name, []).append(rule)
+        by_key[key].append(rule)
+
+    added = []
+    for name, history in variants.items():
+        for epoch, keys in history.items():
+            for key in keys:
+                if key not in by_key:
+                    file, group, _, labels = key
+                    gap = ObservationGap(epoch, "alert_added", group)
+                    rule = RuleObservations(name, dict(labels), file=file, group=group, gaps=(gap,))
+                    by_key[key].append(rule)
+                    added.append(rule)
 
     historical = {}
-    for row in series:
-        ticks = {float(ts) for ts, _ in row["values"] if float(ts) < observed_end}
-        if not ticks:
-            continue
-        metric = row["metric"]
+    for metric, ticks, active in alert_sample_groups(series, variants, observed_end):
         name = metric["alertname"]
         labels = {k: v for k, v in metric.items() if k not in ALERT_SERIES_LABELS}
         label_set = frozenset(labels.items())
         if name in by_name:
-            candidates = [rule for rule in by_name[name] if rule.matches(labels)]
+            eligible = by_name[name] if active is None else chain.from_iterable(by_key[key] for key in active)
+            candidates = [rule for rule in eligible if rule.matches(labels)]
             if len(candidates) != 1:
                 # An unmatched series can reflect a label change on any rule of this name.
                 reason = "alert_ambiguous" if candidates else "alert_unmatched"
@@ -992,7 +1044,10 @@ def summarize_rules(snapshot, series, fault_on, observed_end, affected=None, gap
         elif metric["alertstate"] == "firing":
             owner.firing_times.update(ticks)
 
-    rows = [r for variants in by_name.values() for r in variants] + list(historical.values())
+    for rule in added:
+        if rule.pending_by_labels or rule.firing_times or rule.attribution_gaps:
+            by_name[rule.name].append(rule)
+    rows = [*chain.from_iterable(by_name.values()), *historical.values()]
     reports = []
     rows.sort(key=lambda r: (
         r.name, r.file or "", r.group or "", sorted(r.labels.items()), r.duration or 0
@@ -1232,8 +1287,9 @@ def result(as_json: bool = False, run_id: str | None = None) -> int:
         print("      이 구간의 알람 발생 여부와 지속 시간을 판정할 수 없음.", file=error_output)
         return 1
 
-    series = alert_history(baseline_start, observed_end)
-    alerts = summarize_rules(rules, series, fault_on, observed_end, affected, tuple(first_gaps))
+    variants = reloaded_variants(rules, epochs, fault_on, observed_end)
+    series = alert_history(baseline_start, observed_end, source_times=bool(variants))
+    alerts = summarize_rules(rules, series, fault_on, observed_end, affected, tuple(first_gaps), variants=variants)
     withheld = [alert for alert in alerts if alert.get("evaluation_status") == "withheld"]
     if withheld and len(withheld) == len(alerts):
         warnings = dict.fromkeys(
